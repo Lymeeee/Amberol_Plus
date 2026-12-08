@@ -7,19 +7,26 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-        Mutex,
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+        Arc, Mutex,
     },
     thread,
 };
 
 use color_thief::{get_palette, ColorFormat};
 use gtk::{gdk, gio, glib, prelude::*};
+use itertools::Itertools;
+use lofty::{
+    prelude::{Accessor, AudioFile, TaggedFileExt},
+    probe::Probe,
+    tag::ItemKey,
+};
 use log::{debug, warn};
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 
 use crate::{
-    audio::{Queue, RepeatMode, Song},
+    audio::{CoverCache, Queue, RepeatMode, Song},
     config::APPLICATION_ID,
 };
 
@@ -593,6 +600,179 @@ pub fn load_cached_songs() -> Option<Vec<gio::File>> {
     }
 
     Some(res)
+}
+
+pub struct ScannedSong {
+    pub index: usize,
+    pub uri: String,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub album: Option<String>,
+    pub duration: u64,
+    pub uuid: Option<String>,
+    pub cover_uuid: Option<String>,
+}
+
+pub enum ScanEvent {
+    Progress(u32, u32),
+    Finished(Vec<ScannedSong>),
+}
+
+fn scan_single_file(index: usize, uri: String, path: PathBuf) -> Option<ScannedSong> {
+    let (mime_type, _) = gio::content_type_guess(Some(&path), None);
+    if !mime_type.starts_with("audio") || mime_type.ends_with("x-mpegurl") {
+        return None;
+    }
+
+    let file_probe = match Probe::open(&path) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("Unable to open file {:?}: {}", path, e);
+            return None;
+        }
+    };
+
+    let tagged_file = match file_probe.guess_file_type() {
+        Ok(t) => match t.read() {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("Unable to read parsed file {:?}: {}", path, e);
+                return None;
+            }
+        },
+        Err(e) => {
+            warn!("Unable to parse file type {:?}: {}", path, e);
+            return None;
+        }
+    };
+
+    let mut artist = None;
+    let mut title = None;
+    let mut album = None;
+    let mut cover_uuid = None;
+
+    if let Some(tag) = tagged_file.primary_tag() {
+        artist = Some(tag.get_strings(ItemKey::TrackArtist).join(", "));
+        title = tag.title().map(|s| s.to_string());
+        album = tag.album().map(|s| s.to_string());
+        cover_uuid = Some(CoverCache::compute_uuid(&path, tag));
+    } else {
+        for tag in tagged_file.tags() {
+            artist = Some(tag.get_strings(ItemKey::TrackArtist).join(", "));
+            title = tag.title().map(|s| s.to_string());
+            album = tag.album().map(|s| s.to_string());
+            cover_uuid = Some(CoverCache::compute_uuid(&path, tag));
+
+            if artist.is_some() && title.is_some() {
+                break;
+            }
+        }
+    }
+
+    if cover_uuid.is_none() {
+        let mut hasher = Sha256::new();
+        hasher.update(path.to_string_lossy().as_bytes());
+        cover_uuid = Some(format!("{:x}", hasher.finalize()));
+    }
+
+    let uuid = path.file_name().map(|name| {
+        let mut hasher = Sha256::new();
+        hasher.update(name.to_string_lossy().as_bytes());
+        if let Some(ref artist) = artist {
+            hasher.update(artist);
+        }
+        if let Some(ref title) = title {
+            hasher.update(title);
+        }
+        if let Some(ref album) = album {
+            hasher.update(album);
+        }
+        format!("{:x}", hasher.finalize())
+    });
+
+    let duration = tagged_file.properties().duration().as_secs();
+
+    Some(ScannedSong {
+        index,
+        uri,
+        artist,
+        title,
+        album,
+        duration,
+        uuid,
+        cover_uuid,
+    })
+}
+
+pub fn scan_files_parallel(files: Vec<gio::File>) -> async_channel::Receiver<ScanEvent> {
+    let items: Vec<(usize, String, PathBuf)> = files
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, f)| {
+            let path = f.path()?;
+            Some((idx, f.uri().to_string(), path))
+        })
+        .collect();
+
+    let (tx, rx) = async_channel::unbounded();
+
+    thread::spawn(move || {
+        let total = items.len() as u32;
+        if total == 0 {
+            let _ = tx.send_blocking(ScanEvent::Finished(Vec::new()));
+            return;
+        }
+
+        let n_workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(items.len());
+        let progress_step = (total / 100).clamp(8, 64);
+
+        let items = Arc::new(items);
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let done_count = Arc::new(AtomicU32::new(0));
+
+        let mut handles = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            let items = Arc::clone(&items);
+            let next_idx = Arc::clone(&next_idx);
+            let done_count = Arc::clone(&done_count);
+            let tx = tx.clone();
+
+            handles.push(thread::spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let (orig_idx, ref uri, ref path) = items[i];
+                    if let Some(song) = scan_single_file(orig_idx, uri.clone(), path.clone()) {
+                        local.push(song);
+                    }
+                    let done = done_count.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                    if done % progress_step == 0 || done == total {
+                        let _ = tx.send_blocking(ScanEvent::Progress(done, total));
+                    }
+                }
+                local
+            }));
+        }
+
+        let mut all_songs = Vec::with_capacity(items.len());
+        for handle in handles {
+            if let Ok(mut local) = handle.join() {
+                all_songs.append(&mut local);
+            }
+        }
+        all_songs.sort_unstable_by_key(|s| s.index);
+
+        let _ = tx.send_blocking(ScanEvent::Finished(all_songs));
+    });
+
+    rx
 }
 
 pub fn has_cached_playlist() -> bool {

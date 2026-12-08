@@ -125,7 +125,7 @@ impl CoverCache {
         None
     }
 
-    pub fn cover_art(&mut self, path: &Path, tag: &lofty::tag::Tag) -> Option<(CoverArt, String)> {
+    pub fn compute_uuid(path: &Path, tag: &lofty::tag::Tag) -> String {
         let mut album_artist = None;
         let mut track_artist = None;
         let mut album = None;
@@ -160,13 +160,17 @@ impl CoverCache {
             }
 
             if let Some(parent) = path.parent() {
-                hasher.update(parent.to_str().unwrap());
+                hasher.update(parent.to_string_lossy().as_bytes());
             }
         } else {
-            hasher.update(path.to_str().unwrap());
+            hasher.update(path.to_string_lossy().as_bytes());
         }
 
-        let uuid = format!("{:x}", hasher.finalize());
+        format!("{:x}", hasher.finalize())
+    }
+
+    pub fn cover_art(&mut self, path: &Path, tag: &lofty::tag::Tag) -> Option<(CoverArt, String)> {
+        let uuid = Self::compute_uuid(path, tag);
 
         match self.lookup(&uuid) {
             Some(c) => {
@@ -263,6 +267,27 @@ impl CoverCache {
         self.add_entry(uuid, res.clone());
 
         Some(res)
+    }
+
+    pub fn load_from_file(&mut self, path: &Path) -> Option<(CoverArt, String)> {
+        use lofty::{prelude::TaggedFileExt, probe::Probe};
+
+        let file_probe = Probe::open(path).ok()?;
+        let tagged_file = file_probe.guess_file_type().ok()?.read().ok()?;
+
+        if let Some(tag) = tagged_file.primary_tag() {
+            if let Some(res) = self.cover_art(path, tag) {
+                return Some(res);
+            }
+        } else {
+            for tag in tagged_file.tags() {
+                if let Some(res) = self.cover_art(path, tag) {
+                    return Some(res);
+                }
+            }
+        }
+
+        None
     }
 
     pub fn clear(&mut self) {

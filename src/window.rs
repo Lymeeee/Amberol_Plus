@@ -621,44 +621,28 @@ impl Window {
 
         // Begin the trace
         let now = Instant::now();
-
-        // Turn the list of files into songs one at a time into the main loop
         let n_files = queue.len() as u32;
+        let rx = utils::scan_files_parallel(queue);
+        let win_weak = self.downgrade();
 
-        let mut files = queue.into_iter();
-        let mut songs = Vec::new();
-        let mut cur_file: u32 = 0;
-        let mut duplicates: u32 = 0;
+        glib::MainContext::default().spawn_local(async move {
+            while let Ok(event) = rx.recv().await {
+                let Some(win) = win_weak.upgrade() else {
+                    break;
+                };
 
-        glib::idle_add_local(clone!(
-            #[weak(rename_to = win)]
-            self,
-            #[upgrade_or]
-            glib::ControlFlow::Break,
-            move || {
-                files
-                    .next()
-                    .map(|f| {
-                        win.imp().playlist_view.update_loading(cur_file, n_files);
-                        if let Ok(s) = Song::from_uri(f.uri().as_str()) {
-                            if let Some(player) = win.player() {
-                                let queue = player.queue();
-                                if queue.contains(&s) {
-                                    duplicates += 1;
-                                } else {
-                                    songs.push(s);
-                                    cur_file += 1;
-                                }
-                            }
-                        }
-                    })
-                    .map(|_| glib::ControlFlow::Continue)
-                    .unwrap_or_else(|| {
+                match event {
+                    utils::ScanEvent::Progress(cur, total) => {
+                        win.imp().playlist_view.update_loading(cur, total);
+                    }
+                    utils::ScanEvent::Finished(scanned) => {
                         debug!(
-                            "Total loading time for {} files: {} ms",
+                            "Parallel loading time for {} files: {} ms",
                             n_files,
                             now.elapsed().as_millis()
                         );
+
+                        win.imp().playlist_view.end_loading();
 
                         // Re-enable the actions
                         win.action_set_enabled("queue.add-song", true);
@@ -671,65 +655,94 @@ impl Window {
                         win.action_set_enabled("queue.refresh-folder", has_folder);
                         win.action_set_enabled("queue.clear", true);
 
-                        if songs.is_empty() {
-                            if duplicates == 0 {
-                                win.add_toast(i18n("No songs found"));
-                            }
-                        } else if let Some(player) = win.player() {
+                        let mut songs = Vec::with_capacity(scanned.len());
+                        let mut duplicates: u32 = 0;
+
+                        if let Some(player) = win.player() {
                             let queue = player.queue();
-                            let was_empty = queue.is_empty();
+                            let existing_songs = queue.songs();
+                            let existing_uuids: HashSet<String> = existing_songs
+                                .iter()
+                                .filter_map(|s| s.uuid())
+                                .collect();
+                            let existing_uris: HashSet<String> =
+                                existing_songs.iter().map(|s| s.uri()).collect();
 
-                            win.imp().playlist_view.end_loading();
-
-                            // Bulk add to avoid hammering the UI with list model updates
-                            queue.add_songs(&songs);
-
-                            // Store the current state of the playlist
-                            utils::store_playlist(queue);
-
-                            debug!(
-                                "Queue was empty: {}, new size: {}",
-                                was_empty,
-                                queue.n_songs()
-                            );
-                            if was_empty {
-                                player.skip_to(0);
+                            for item in scanned {
+                                let is_dup = match item.uuid {
+                                    Some(ref u) => existing_uuids.contains(u),
+                                    None => existing_uris.contains(&item.uri),
+                                };
+                                if is_dup {
+                                    duplicates += 1;
+                                } else {
+                                    songs.push(Song::from_cached(
+                                        &item.uri,
+                                        item.artist,
+                                        item.title,
+                                        item.album,
+                                        item.duration,
+                                        item.uuid,
+                                        item.cover_uuid,
+                                        None,
+                                    ));
+                                }
                             }
 
-                            // Allow jumping to the song we just added
-                            if songs.len() == 1 {
-                                // If we added a single song, and the queue was empty, we
-                                // dispense with the pleasantries and we start playing
-                                // immediately; otherwise, we let the user choose whether
-                                // to jump to the newly added song
-                                if was_empty {
-                                    player.play();
-                                } else {
-                                    win.add_skip_to_toast(
-                                        i18n("Added a new song"),
-                                        i18n("Play"),
-                                        queue.n_songs() - 1,
-                                    );
+                            if songs.is_empty() {
+                                if duplicates == 0 {
+                                    win.add_toast(i18n("No songs found"));
                                 }
                             } else {
-                                let msg = ni18n_f(
-                                    // Translators: the `{}` must be left unmodified;
-                                    // it will be expanded to the number of songs added
-                                    // to the playlist
-                                    "Added one song",
-                                    "Added {} songs",
-                                    songs.len() as u32,
-                                    &[&songs.len().to_string()],
-                                );
+                                let was_empty = queue.is_empty();
 
-                                win.add_toast(msg);
+                                // Bulk add to avoid hammering the UI with list model updates
+                                queue.add_songs(&songs);
+
+                                // Store the current state of the playlist
+                                utils::store_playlist(queue);
+
+                                debug!(
+                                    "Queue was empty: {}, new size: {}",
+                                    was_empty,
+                                    queue.n_songs()
+                                );
+                                if was_empty {
+                                    player.skip_to(0);
+                                }
+
+                                // Allow jumping to the song we just added
+                                if songs.len() == 1 {
+                                    if was_empty {
+                                        player.play();
+                                    } else {
+                                        win.add_skip_to_toast(
+                                            i18n("Added a new song"),
+                                            i18n("Play"),
+                                            queue.n_songs() - 1,
+                                        );
+                                    }
+                                } else {
+                                    let msg = ni18n_f(
+                                        // Translators: the `{}` must be left unmodified;
+                                        // it will be expanded to the number of songs added
+                                        // to the playlist
+                                        "Added one song",
+                                        "Added {} songs",
+                                        songs.len() as u32,
+                                        &[&songs.len().to_string()],
+                                    );
+
+                                    win.add_toast(msg);
+                                }
                             }
                         }
 
-                        glib::ControlFlow::Break
-                    })
+                        break;
+                    }
+                }
             }
-        ));
+        });
     }
 
     fn select_library_folder(&self, folder: &gio::File) {
@@ -824,29 +837,22 @@ impl Window {
 
         let now = Instant::now();
         let n_files = new_files.len() as u32;
-        let mut files = new_files.into_iter();
-        let mut new_songs = Vec::new();
-        let mut cur_file: u32 = 0;
+        let rx = utils::scan_files_parallel(new_files);
+        let win_weak = self.downgrade();
 
-        glib::idle_add_local(clone!(
-            #[weak(rename_to = win)]
-            self,
-            #[upgrade_or]
-            glib::ControlFlow::Break,
-            move || {
-                files
-                    .next()
-                    .map(|f| {
-                        win.imp().playlist_view.update_loading(cur_file, n_files);
-                        if let Ok(s) = Song::from_uri(f.uri().as_str()) {
-                            new_songs.push(s);
-                        }
-                        cur_file += 1;
-                    })
-                    .map(|_| glib::ControlFlow::Continue)
-                    .unwrap_or_else(|| {
+        glib::MainContext::default().spawn_local(async move {
+            while let Ok(event) = rx.recv().await {
+                let Some(win) = win_weak.upgrade() else {
+                    break;
+                };
+
+                match event {
+                    utils::ScanEvent::Progress(cur, total) => {
+                        win.imp().playlist_view.update_loading(cur, total);
+                    }
+                    utils::ScanEvent::Finished(scanned) => {
                         debug!(
-                            "Incremental folder sync for {} new files: {} ms",
+                            "Parallel incremental folder sync for {} new files: {} ms",
                             n_files,
                             now.elapsed().as_millis()
                         );
@@ -857,6 +863,22 @@ impl Window {
                         win.action_set_enabled("queue.add-folder", true);
                         win.action_set_enabled("queue.select-folder", true);
                         win.action_set_enabled("queue.clear", true);
+
+                        let new_songs: Vec<Song> = scanned
+                            .into_iter()
+                            .map(|item| {
+                                Song::from_cached(
+                                    &item.uri,
+                                    item.artist,
+                                    item.title,
+                                    item.album,
+                                    item.duration,
+                                    item.uuid,
+                                    item.cover_uuid,
+                                    None,
+                                )
+                            })
+                            .collect();
 
                         if let Some(player) = win.player() {
                             let queue = player.queue();
@@ -898,10 +920,11 @@ impl Window {
                             }
                         }
 
-                        glib::ControlFlow::Break
-                    })
+                        break;
+                    }
+                }
             }
-        ));
+        });
     }
 
     fn add_files_to_queue(&self, model: &gio::ListModel) {

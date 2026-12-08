@@ -385,18 +385,36 @@ impl Song {
         }
         self.imp().cover_loaded.set(true);
 
-        let (cover_uuid, cached_palette) = {
+        let (cover_uuid, cached_palette, path) = {
             let data = self.imp().data.borrow();
-            (data.cover_uuid.clone(), data.cached_palette.clone())
+            (
+                data.cover_uuid.clone(),
+                data.cached_palette.clone(),
+                data.file.path(),
+            )
         };
 
-        if let Some(cover_uuid) = cover_uuid {
-            let loaded = {
-                let mut cover_cache = CoverCache::global().lock().unwrap();
-                cover_cache.load_cached(&cover_uuid, cached_palette.as_deref())
-            };
-            if let Some(cover_art) = loaded {
-                self.imp().data.borrow_mut().cover_art = Some(cover_art);
+        let loaded = if let Some(ref cover_uuid) = cover_uuid {
+            let mut cover_cache = CoverCache::global().lock().unwrap();
+            if let Some(cover_art) = cover_cache.load_cached(cover_uuid, cached_palette.as_deref())
+            {
+                Some((cover_art, Some(cover_uuid.clone())))
+            } else if let Some(ref path) = path {
+                cover_cache
+                    .load_from_file(path)
+                    .map(|(art, uuid)| (art, Some(uuid)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((cover_art, new_uuid)) = loaded {
+            let mut data = self.imp().data.borrow_mut();
+            data.cover_art = Some(cover_art);
+            if new_uuid.is_some() {
+                data.cover_uuid = new_uuid;
             }
         }
     }
