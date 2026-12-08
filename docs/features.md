@@ -22,8 +22,8 @@ Amberol Plus is a fork of [GNOME Amberol](https://gitlab.gnome.org/World/amberol
 
 ## 4. Library Folder Selector & Incremental Refresh
 
-- **Select Folder Button (`folder-open-symbolic`)**: Added next to the search button in the playlist header bar (`queue.select-folder`) to pick and remember the active music library directory.
-- **Refresh Button (`view-refresh-symbolic`, `F5`)**: Added next to the folder button (`queue.refresh-folder`) to re-scan the current library folder (disabled when no folder is set).
+- **Select Library Folder (`queue.select-folder`)**: Available in the primary menu (bottom-right menu button) to pick and remember the active music library directory.
+- **Refresh Library (`queue.refresh-folder`, `F5`)**: Available in the primary menu to re-scan the current library folder (disabled when no folder is set).
 - **Incremental Sync**: Existing tracks in the queue are reused without re-reading tags; deleted files are removed and only newly added audio files are parsed, without interrupting current playback.
 
 ## 5. Multi-Threaded Parallel Scanning
