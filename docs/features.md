@@ -18,12 +18,11 @@ Amberol Plus is a fork of [GNOME Amberol](https://gitlab.gnome.org/World/amberol
 
 - Skips the initial "Select a file or folder / Restore Playlist" landing page and opens directly into the main player interface regardless of whether the playlist is empty or populated.
 - Keeps the playlist sidebar accessible even when the queue is empty so a library folder can be selected immediately.
-- Removes the redundant `Playlist` heading from the playlist header bar to keep the top bar clean and uncluttered, retaining the remaining-duration caption.
 
 ## 4. Library Folder Selector & Incremental Refresh
 
-- **Select Library Folder (`queue.select-folder`)**: Available in the primary menu (bottom-right menu button) to pick and remember the active music library directory.
-- **Refresh Library (`queue.refresh-folder`, `F5`)**: Available in the primary menu to re-scan the current library folder (disabled when no folder is set).
+- **Select Playlist Folder Button (`folder-open-symbolic`)**: Placed on the right side of the playlist header bar (`queue.select-folder`) opposite the search button, keeping the header bar clean and balanced.
+- **Multi-Select & Refresh in Primary Menu**: Moves song multi-selection (`queue.select`) into the bottom-right primary menu alongside **Refresh Library** (`queue.refresh-folder`, `F5`).
 - **Incremental Sync**: Existing tracks in the queue are reused without re-reading tags; deleted files are removed and only newly added audio files are parsed, without interrupting current playback.
 
 ## 5. Multi-Threaded Parallel Scanning

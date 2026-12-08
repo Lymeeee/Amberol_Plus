@@ -20,6 +20,15 @@ template $AmberolPlaylistView: Widget {
         orientation: vertical;
         valign: center;
 
+        Label {
+          ellipsize: end;
+          label: _("Playlist");
+
+          styles [
+            "heading",
+          ]
+        }
+
         Label queue_length_label {
           ellipsize: end;
 
@@ -39,11 +48,11 @@ template $AmberolPlaylistView: Widget {
       }
 
       [end]
-      ToggleButton select_button {
-        icon-name: "selection-mode-symbolic";
-        action-name: "queue.select";
+      Button folder_button {
+        icon-name: "folder-open-symbolic";
+        action-name: "queue.select-folder";
         valign: center;
-        tooltip-text: _("Select Songs in the Playlist");
+        tooltip-text: _("Select Playlist Folder");
       }
     }
 
