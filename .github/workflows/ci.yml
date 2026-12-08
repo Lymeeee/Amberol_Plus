@@ -9,8 +9,16 @@ on:
 
 jobs:
   flatpak:
-    name: Build Flatpak
-    runs-on: ubuntu-latest
+    name: Build Flatpak (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout repository
@@ -32,11 +40,11 @@ jobs:
       - name: Build Flatpak bundle
         run: |
           flatpak-builder --user --force-clean --repo=repo build-dir build-aux/io.bassi.Amberol.Plus.json
-          flatpak build-bundle repo Amberol_Plus.flatpak io.bassi.Amberol.Devel --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+          flatpak build-bundle --arch=${{ matrix.arch }} repo Amberol_Plus-${{ matrix.arch }}.flatpak io.bassi.Amberol.Devel --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
 
       - name: Upload Flatpak artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Amberol_Plus-flatpak
-          path: Amberol_Plus.flatpak
+          name: Amberol_Plus-${{ matrix.arch }}
+          path: Amberol_Plus-${{ matrix.arch }}.flatpak
           retention-days: 30
