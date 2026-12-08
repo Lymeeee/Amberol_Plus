@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     path::PathBuf,
     rc::Rc,
     str::FromStr,
@@ -84,6 +85,7 @@ mod imp {
         pub playlist_visible: Cell<bool>,
         pub playlist_selection: Cell<bool>,
         pub playlist_search: Cell<bool>,
+        pub restoring_playlist: Cell<bool>,
         pub replaygain_mode: Cell<ReplayGainMode>,
 
         pub playlist_filtermodel: RefCell<Option<gio::ListModel>>,
@@ -193,6 +195,35 @@ mod imp {
                     }
                 }
             });
+            klass.install_action_async("queue.select-folder", None, |win, _, _| async move {
+                debug!("Window::queue.select-folder()");
+                let initial_folder = win
+                    .player()
+                    .and_then(|p| p.queue().library_folder())
+                    .map(|uri| gio::File::for_uri(&uri))
+                    .unwrap_or_else(|| {
+                        let xdg_music = match glib::user_special_dir(glib::UserDirectory::Music) {
+                            Some(p) => p,
+                            None => glib::current_dir(),
+                        };
+                        gio::File::for_path(&xdg_music)
+                    });
+
+                let dialog = gtk::FileDialog::builder()
+                    .accept_label(&i18n("_Select Folder"))
+                    .initial_folder(&initial_folder)
+                    .modal(true)
+                    .title(&i18n("Select Playlist Folder"))
+                    .build();
+
+                if let Ok(folder) = dialog.select_folder_future(Some(&win)).await {
+                    win.select_library_folder(&folder);
+                }
+            });
+            klass.install_action("queue.refresh-folder", None, move |win, _, _| {
+                debug!("Window::queue.refresh-folder()");
+                win.refresh_library_folder();
+            });
             klass.install_action("queue.restore-playlist", None, move |win, _, _| {
                 debug!("Window::queue.restore-playlist()");
                 win.restore_playlist();
@@ -253,6 +284,7 @@ mod imp {
                 playlist_visible: Cell::new(true),
                 playlist_selection: Cell::new(false),
                 playlist_search: Cell::new(false),
+                restoring_playlist: Cell::new(false),
                 playlist_filtermodel: RefCell::default(),
                 replaygain_mode: Cell::new(ReplayGainMode::default()),
                 provider: gtk::CssProvider::new(),
@@ -414,16 +446,19 @@ impl Window {
     }
 
     fn reset_queue(&self) {
-        self.set_playlist_visible(false);
         self.set_playlist_shuffled(false);
         self.set_playlist_selection(false);
+        self.set_playlist_search(false);
         self.update_style(None);
     }
 
     fn clear_queue(&self) {
+        utils::clear_cached_playlist();
         if let Some(p) = self.player() {
+            p.queue().set_library_folder(None);
             p.clear_queue();
         }
+        self.action_set_enabled("queue.refresh-folder", false);
     }
 
     fn playlist_visible(&self) -> bool {
@@ -454,6 +489,10 @@ impl Window {
 
                 if reset_song {
                     player.skip_to(0);
+                }
+
+                if !imp.restoring_playlist.get() && !queue.is_empty() {
+                    utils::store_playlist(queue);
                 }
             }
 
@@ -501,10 +540,65 @@ impl Window {
         }
     }
 
+    pub fn auto_restore_playlist(&self) {
+        if let Some(player) = self.player() {
+            if player.queue().is_empty() && utils::has_cached_playlist() {
+                self.restore_playlist();
+            }
+        }
+    }
+
     fn restore_playlist(&self) {
+        if self.restore_playlist_snapshot() {
+            return;
+        }
+
         if let Some(songs) = utils::load_cached_songs() {
             self.queue_songs(songs);
         }
+    }
+
+    fn restore_playlist_snapshot(&self) -> bool {
+        let now = Instant::now();
+        let restored = match utils::load_playlist_snapshot() {
+            Some(r) => r,
+            None => return false,
+        };
+
+        if let Some(player) = self.player() {
+            let queue = player.queue();
+            let n_songs = restored.songs.len();
+
+            self.imp().restoring_playlist.set(true);
+
+            self.switch_mode(WindowMode::MainView);
+            self.set_playlist_visible(true);
+
+            queue.set_library_folder(restored.library_folder);
+            self.action_set_enabled("queue.refresh-folder", queue.library_folder().is_some());
+
+            queue.add_songs(&restored.songs);
+            player.set_repeat_mode(restored.repeat_mode);
+
+            let target_idx = restored.current_index.unwrap_or(0);
+            player.skip_to(target_idx);
+
+            if restored.shuffled {
+                self.set_playlist_shuffled(true);
+            }
+
+            self.imp().restoring_playlist.set(false);
+            self.scroll_playlist_to_song();
+
+            debug!(
+                "Restored playlist snapshot ({} songs) in {} ms",
+                n_songs,
+                now.elapsed().as_millis()
+            );
+            return true;
+        }
+
+        false
     }
 
     fn queue_songs(&self, queue: Vec<gio::File>) {
@@ -518,6 +612,8 @@ impl Window {
         // Disable actions on the queue; loading is "atomic"
         self.action_set_enabled("queue.add-song", false);
         self.action_set_enabled("queue.add-folder", false);
+        self.action_set_enabled("queue.select-folder", false);
+        self.action_set_enabled("queue.refresh-folder", false);
         self.action_set_enabled("queue.clear", false);
 
         self.set_playlist_visible(true);
@@ -567,6 +663,12 @@ impl Window {
                         // Re-enable the actions
                         win.action_set_enabled("queue.add-song", true);
                         win.action_set_enabled("queue.add-folder", true);
+                        win.action_set_enabled("queue.select-folder", true);
+                        let has_folder = win
+                            .player()
+                            .and_then(|p| p.queue().library_folder())
+                            .is_some();
+                        win.action_set_enabled("queue.refresh-folder", has_folder);
                         win.action_set_enabled("queue.clear", true);
 
                         if songs.is_empty() {
@@ -630,8 +732,182 @@ impl Window {
         ));
     }
 
+    fn select_library_folder(&self, folder: &gio::File) {
+        if let Some(player) = self.player() {
+            player
+                .queue()
+                .set_library_folder(Some(folder.uri().to_string()));
+            self.action_set_enabled("queue.refresh-folder", true);
+        }
+        self.sync_folder_library(folder);
+    }
+
+    fn refresh_library_folder(&self) {
+        if let Some(uri) = self.player().and_then(|p| p.queue().library_folder()) {
+            let folder = gio::File::for_uri(&uri);
+            self.sync_folder_library(&folder);
+        }
+    }
+
+    fn sync_folder_library(&self, folder: &gio::File) {
+        let player = match self.player() {
+            Some(p) => p,
+            None => return,
+        };
+
+        self.switch_mode(WindowMode::MainView);
+        self.set_playlist_visible(true);
+
+        let scanned_files = utils::load_files_from_folder(folder, true);
+        let audio_files: Vec<gio::File> = scanned_files
+            .into_iter()
+            .filter(|f| {
+                if let Some(path) = f.path() {
+                    let (mime_type, _) = gio::content_type_guess(Some(&path), None);
+                    mime_type.starts_with("audio") && !mime_type.ends_with("x-mpegurl")
+                } else {
+                    false
+                }
+            })
+            .collect();
+
+        let scanned_uris: HashSet<String> =
+            audio_files.iter().map(|f| f.uri().to_string()).collect();
+
+        let queue = player.queue();
+        let existing_songs = queue.songs();
+        let existing_uris: HashSet<String> = existing_songs.iter().map(|s| s.uri()).collect();
+
+        let removed_songs: Vec<Song> = existing_songs
+            .iter()
+            .filter(|s| !scanned_uris.contains(&s.uri()))
+            .cloned()
+            .collect();
+        let kept_count = existing_songs.len().saturating_sub(removed_songs.len());
+
+        let new_files: Vec<gio::File> = audio_files
+            .into_iter()
+            .filter(|f| !existing_uris.contains(f.uri().as_str()))
+            .collect();
+
+        if new_files.is_empty() && removed_songs.is_empty() {
+            if queue.is_empty() {
+                self.add_toast(i18n("No available song found"));
+            } else {
+                utils::store_playlist(queue);
+                self.add_toast(i18n("Playlist is up to date"));
+            }
+            return;
+        }
+
+        if new_files.is_empty() {
+            if kept_count == 0 {
+                player.clear_queue();
+            } else {
+                for song in &removed_songs {
+                    player.remove_song(song);
+                }
+            }
+            utils::store_playlist(queue);
+            self.add_toast(i18n("Playlist refreshed"));
+            return;
+        }
+
+        // Disable actions on the queue while loading new files
+        self.action_set_enabled("queue.add-song", false);
+        self.action_set_enabled("queue.add-folder", false);
+        self.action_set_enabled("queue.select-folder", false);
+        self.action_set_enabled("queue.refresh-folder", false);
+        self.action_set_enabled("queue.clear", false);
+
+        self.imp().playlist_view.begin_loading();
+
+        let now = Instant::now();
+        let n_files = new_files.len() as u32;
+        let mut files = new_files.into_iter();
+        let mut new_songs = Vec::new();
+        let mut cur_file: u32 = 0;
+
+        glib::idle_add_local(clone!(
+            #[weak(rename_to = win)]
+            self,
+            #[upgrade_or]
+            glib::ControlFlow::Break,
+            move || {
+                files
+                    .next()
+                    .map(|f| {
+                        win.imp().playlist_view.update_loading(cur_file, n_files);
+                        if let Ok(s) = Song::from_uri(f.uri().as_str()) {
+                            new_songs.push(s);
+                        }
+                        cur_file += 1;
+                    })
+                    .map(|_| glib::ControlFlow::Continue)
+                    .unwrap_or_else(|| {
+                        debug!(
+                            "Incremental folder sync for {} new files: {} ms",
+                            n_files,
+                            now.elapsed().as_millis()
+                        );
+
+                        win.imp().playlist_view.end_loading();
+
+                        win.action_set_enabled("queue.add-song", true);
+                        win.action_set_enabled("queue.add-folder", true);
+                        win.action_set_enabled("queue.select-folder", true);
+                        win.action_set_enabled("queue.clear", true);
+
+                        if let Some(player) = win.player() {
+                            let queue = player.queue();
+                            let has_folder = queue.library_folder().is_some();
+                            win.action_set_enabled("queue.refresh-folder", has_folder);
+
+                            if !removed_songs.is_empty() {
+                                if kept_count == 0 {
+                                    player.clear_queue();
+                                } else {
+                                    for song in &removed_songs {
+                                        player.remove_song(song);
+                                    }
+                                }
+                            }
+
+                            if !new_songs.is_empty() {
+                                let was_empty = queue.is_empty();
+                                queue.add_songs(&new_songs);
+                                if was_empty {
+                                    player.skip_to(0);
+                                }
+                            }
+
+                            utils::store_playlist(queue);
+
+                            if new_songs.is_empty() && removed_songs.is_empty() {
+                                win.add_toast(i18n("No songs found"));
+                            } else if !new_songs.is_empty() && removed_songs.is_empty() {
+                                let msg = ni18n_f(
+                                    "Added one song",
+                                    "Added {} songs",
+                                    new_songs.len() as u32,
+                                    &[&new_songs.len().to_string()],
+                                );
+                                win.add_toast(msg);
+                            } else {
+                                win.add_toast(i18n("Playlist refreshed"));
+                            }
+                        }
+
+                        glib::ControlFlow::Break
+                    })
+            }
+        ));
+    }
+
     fn add_files_to_queue(&self, model: &gio::ListModel) {
         let mut queue: Vec<gio::File> = vec![];
+        let mut single_folder: Option<gio::File> = None;
+        let mut folder_count = 0;
 
         for pos in 0..model.n_items() {
             let file = model.item(pos).unwrap().downcast::<gio::File>().unwrap();
@@ -652,10 +928,23 @@ impl Window {
                     }
                     gio::FileType::Directory => {
                         debug!("Adding folder '{}' to the queue", file.uri());
+                        folder_count += 1;
+                        single_folder = Some(file.clone());
                         let files = utils::load_files_from_folder(&file, true);
                         queue.extend(files);
                     }
                     _ => (),
+                }
+            }
+        }
+
+        if folder_count == 1 && model.n_items() == 1 {
+            if let (Some(folder), Some(player)) = (single_folder, self.player()) {
+                if player.queue().library_folder().is_none() {
+                    player
+                        .queue()
+                        .set_library_folder(Some(folder.uri().to_string()));
+                    self.action_set_enabled("queue.refresh-folder", true);
                 }
             }
         }
@@ -786,6 +1075,8 @@ impl Window {
                             win.reset_queue();
                         } else {
                             win.action_set_enabled("queue.toggle", true);
+                            win.action_set_enabled("queue.search", true);
+                            win.action_set_enabled("queue.select", true);
                             win.action_set_enabled("queue.shuffle", queue.n_songs() > 1);
 
                             win.action_set_enabled("win.play", true);
@@ -814,6 +1105,10 @@ impl Window {
                         win.imp()
                             .playback_control
                             .set_repeat_mode(queue.repeat_mode());
+
+                        if !win.imp().restoring_playlist.get() && !queue.is_empty() {
+                            utils::store_playlist(queue);
+                        }
                     }
                 ),
             );
@@ -835,6 +1130,10 @@ impl Window {
                             }
                         } else {
                             win.action_set_enabled("win.next", true);
+                        }
+
+                        if !win.imp().restoring_playlist.get() && !queue.is_empty() {
+                            utils::store_playlist(queue);
                         }
                     }
                 ),
@@ -1021,6 +1320,10 @@ impl Window {
                 .set_int("window-height", height)
                 .expect("Unable to stop window-height");
 
+            if let Some(player) = window.player() {
+                utils::store_playlist_sync(player.queue());
+            }
+
             window.unbind_queue();
             window.unbind_state();
             window.unbind_waveform();
@@ -1042,8 +1345,11 @@ impl Window {
             self.action_set_enabled("win.previous", !queue.is_empty());
             self.action_set_enabled("win.next", !queue.is_last_song());
 
-            self.action_set_enabled("queue.toggle", !queue.is_empty());
+            self.action_set_enabled("queue.toggle", true);
+            self.action_set_enabled("queue.search", !queue.is_empty());
+            self.action_set_enabled("queue.select", !queue.is_empty());
             self.action_set_enabled("queue.shuffle", queue.n_songs() > 1);
+            self.action_set_enabled("queue.refresh-folder", queue.library_folder().is_some());
             self.action_set_enabled("win.replaygain", player.replaygain_available());
 
             let replaygain = self.imp().settings.enum_("replay-gain").into();
@@ -1081,12 +1387,7 @@ impl Window {
                     .add_css_class("suggested-action");
             }
 
-            let state = player.state();
-            if state.playing() || !queue.is_empty() {
-                self.switch_mode(WindowMode::MainView);
-            } else {
-                self.switch_mode(WindowMode::InitialView);
-            }
+            self.switch_mode(WindowMode::MainView);
         }
     }
 

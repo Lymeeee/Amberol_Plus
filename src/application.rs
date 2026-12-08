@@ -67,6 +67,7 @@ mod imp {
 
             obj.set_accels_for_action("queue.add-song", &["<primary>s"]);
             obj.set_accels_for_action("queue.add-folder", &["<primary>a"]);
+            obj.set_accels_for_action("queue.refresh-folder", &["F5"]);
             obj.set_accels_for_action("queue.clear", &["<primary>L"]);
             obj.set_accels_for_action("queue.toggle", &["F9"]);
             obj.set_accels_for_action("queue.search", &["<primary>F"]);
@@ -91,7 +92,14 @@ mod imp {
         fn activate(&self) {
             debug!("Application::activate");
 
-            self.obj().present_main_window();
+            let application = self.obj();
+            application.present_main_window();
+            if let Some(window) = application.active_window() {
+                window
+                    .downcast_ref::<Window>()
+                    .unwrap()
+                    .auto_restore_playlist();
+            }
         }
 
         fn open(&self, files: &[gio::File], _hint: &str) {
@@ -102,6 +110,13 @@ mod imp {
             if let Some(window) = application.active_window() {
                 window.downcast_ref::<Window>().unwrap().open_files(files);
             }
+        }
+
+        fn shutdown(&self) {
+            debug!("Application::shutdown");
+
+            utils::store_playlist_sync(self.player.queue());
+            self.parent_shutdown();
         }
     }
 

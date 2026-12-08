@@ -16,6 +16,22 @@ template $AmberolPlaylistView: Widget {
         tooltip-text: _("Search Songs in the Playlist");
       }
 
+      [start]
+      Button folder_button {
+        icon-name: "folder-open-symbolic";
+        action-name: "queue.select-folder";
+        valign: center;
+        tooltip-text: _("Select Playlist Folder");
+      }
+
+      [start]
+      Button refresh_button {
+        icon-name: "view-refresh-symbolic";
+        action-name: "queue.refresh-folder";
+        valign: center;
+        tooltip-text: _("Refresh Playlist Folder");
+      }
+
       title-widget: Box queue_length_box {
         orientation: vertical;
         valign: center;

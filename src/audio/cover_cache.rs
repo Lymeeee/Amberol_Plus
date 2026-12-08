@@ -221,6 +221,50 @@ impl CoverCache {
         }
     }
 
+    pub fn load_cached(
+        &mut self,
+        uuid: &str,
+        cached_palette: Option<&[gdk::RGBA]>,
+    ) -> Option<CoverArt> {
+        if let Some(c) = self.entries.get(uuid) {
+            debug!("Found cover in memory cache for UUID '{}'", uuid);
+            return Some(c.clone());
+        }
+
+        let mut cache_path = glib::user_cache_dir();
+        cache_path.push("amberol");
+        cache_path.push("covers");
+        cache_path.push(format!("{}.png", uuid));
+
+        if !cache_path.exists() {
+            return None;
+        }
+
+        debug!("Loading cached cover art from {:?}", &cache_path);
+
+        let (texture, palette) = match cached_palette {
+            Some(p) if !p.is_empty() => {
+                let texture = gdk::Texture::from_filename(&cache_path).ok()?;
+                (texture, p.to_vec())
+            }
+            _ => {
+                let pixbuf = gdk_pixbuf::Pixbuf::from_file(&cache_path).ok()?;
+                let texture = gdk::Texture::for_pixbuf(&pixbuf);
+                let palette = utils::load_palette(&pixbuf)?;
+                (texture, palette)
+            }
+        };
+
+        let res = CoverArt {
+            texture,
+            palette,
+            cache: Some(cache_path),
+        };
+        self.add_entry(uuid, res.clone());
+
+        Some(res)
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }

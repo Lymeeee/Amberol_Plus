@@ -512,6 +512,10 @@ impl AudioPlayer {
         }
     }
 
+    pub fn set_repeat_mode(&self, repeat: RepeatMode) {
+        self.update_repeat_mode(repeat);
+    }
+
     fn update_repeat_mode(&self, repeat: RepeatMode) {
         if repeat != self.queue.repeat_mode() {
             self.queue.set_repeat_mode(repeat);

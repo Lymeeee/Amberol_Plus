@@ -2,14 +2,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use core::cmp::Ordering;
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        Mutex,
+    },
+    thread,
+};
 
 use color_thief::{get_palette, ColorFormat};
 use gtk::{gdk, gio, glib, prelude::*};
 use log::{debug, warn};
+use once_cell::sync::Lazy;
 
 use crate::{
-    audio::{Queue, Song},
+    audio::{Queue, RepeatMode, Song},
     config::APPLICATION_ID,
 };
 
@@ -243,38 +253,324 @@ pub fn load_files_from_folder(folder: &gio::File, recursive: bool) -> Vec<gio::F
     res
 }
 
-pub fn store_playlist(queue: &Queue) {
-    let pls = glib::KeyFile::new();
-    pls.set_string("playlist", "X-GNOME-Title", "Amberol's current playlist");
+static PLAYLIST_SAVE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static PLAYLIST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-    pls.set_int64("playlist", "NumberOfEntries", queue.n_songs() as i64);
+struct CachedSong {
+    uri: String,
+    artist: Option<String>,
+    title: Option<String>,
+    album: Option<String>,
+    duration: u64,
+    uuid: Option<String>,
+    cover_uuid: Option<String>,
+}
 
-    let model = queue.model();
-    for i in 0..model.n_items() {
-        let item = model.item(i).unwrap();
-        let song = item.downcast_ref::<Song>().unwrap();
-        let path = song.file().path().expect("Unknown file");
-        let path_str = path.to_string_lossy();
-        pls.set_value("playlist", &format!("File{i}"), &path_str);
+struct PlaylistSnapshot {
+    songs: Vec<CachedSong>,
+    palettes: HashMap<String, Vec<[f32; 4]>>,
+    current_uri: Option<String>,
+    library_folder: Option<String>,
+    repeat_mode: RepeatMode,
+    shuffled: bool,
+}
+
+pub struct RestoredPlaylist {
+    pub songs: Vec<Song>,
+    pub current_index: Option<u32>,
+    pub library_folder: Option<String>,
+    pub repeat_mode: RepeatMode,
+    pub shuffled: bool,
+}
+
+fn playlists_cache_dir() -> PathBuf {
+    let mut dir = glib::user_cache_dir();
+    dir.push("amberol");
+    dir.push("playlists");
+    dir
+}
+
+fn playlist_state_path() -> PathBuf {
+    let mut path = playlists_cache_dir();
+    path.push("state.json");
+    path
+}
+
+fn playlist_pls_path() -> PathBuf {
+    let mut path = playlists_cache_dir();
+    path.push("current.pls");
+    path
+}
+
+fn snapshot_playlist(queue: &Queue) -> PlaylistSnapshot {
+    let songs_vec = queue.songs();
+    let mut songs = Vec::with_capacity(songs_vec.len());
+    let mut palettes: HashMap<String, Vec<[f32; 4]>> = HashMap::new();
+
+    for song in &songs_vec {
+        let cover_uuid = song.cover_uuid();
+        if let Some(ref cuuid) = cover_uuid {
+            if !palettes.contains_key(cuuid) {
+                if let Some(palette) = song.cached_or_loaded_palette() {
+                    let encoded: Vec<[f32; 4]> = palette
+                        .iter()
+                        .map(|c| [c.red(), c.green(), c.blue(), c.alpha()])
+                        .collect();
+                    palettes.insert(cuuid.clone(), encoded);
+                }
+            }
+        }
+
+        songs.push(CachedSong {
+            uri: song.uri(),
+            artist: song.raw_artist(),
+            title: song.raw_title(),
+            album: song.raw_album(),
+            duration: song.duration(),
+            uuid: song.uuid(),
+            cover_uuid,
+        });
     }
 
-    let mut pls_cache = glib::user_cache_dir();
-    pls_cache.push("amberol");
-    pls_cache.push("playlists");
-    glib::mkdir_with_parents(&pls_cache, 0o755);
-
-    pls_cache.push("current.pls");
-    match pls.save_to_file(&pls_cache) {
-        Ok(_) => debug!("Current playlist updated to: {:?}", &pls_cache),
-        Err(e) => debug!("Unable to save current playlist: {e}"),
+    PlaylistSnapshot {
+        songs,
+        palettes,
+        current_uri: queue.current_song().map(|s| s.uri()),
+        library_folder: queue.library_folder(),
+        repeat_mode: queue.repeat_mode(),
+        shuffled: queue.is_shuffled(),
     }
 }
 
+fn write_playlist_snapshot(snapshot: &PlaylistSnapshot, generation: u64) {
+    let _guard = PLAYLIST_SAVE_LOCK.lock().unwrap();
+    if PLAYLIST_GENERATION.load(AtomicOrdering::SeqCst) != generation {
+        return;
+    }
+
+    let dir = playlists_cache_dir();
+    glib::mkdir_with_parents(&dir, 0o755);
+
+    let songs_json: Vec<serde_json::Value> = snapshot
+        .songs
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "uri": s.uri,
+                "artist": s.artist,
+                "title": s.title,
+                "album": s.album,
+                "duration": s.duration,
+                "uuid": s.uuid,
+                "cover_uuid": s.cover_uuid,
+            })
+        })
+        .collect();
+
+    let mut palettes_map = serde_json::Map::with_capacity(snapshot.palettes.len());
+    for (k, v) in &snapshot.palettes {
+        palettes_map.insert(k.clone(), serde_json::json!(v));
+    }
+
+    let root = serde_json::json!({
+        "version": 1,
+        "current_uri": snapshot.current_uri,
+        "library_folder": snapshot.library_folder,
+        "repeat_mode": snapshot.repeat_mode.to_string(),
+        "shuffled": snapshot.shuffled,
+        "palettes": palettes_map,
+        "songs": songs_json,
+    });
+
+    let state_path = playlist_state_path();
+    let tmp_path = dir.join("state.json.tmp");
+
+    match serde_json::to_vec(&root) {
+        Ok(bytes) => {
+            if let Err(e) = fs::write(&tmp_path, bytes) {
+                warn!("Unable to write temporary playlist state: {e}");
+                return;
+            }
+            if let Err(e) = fs::rename(&tmp_path, &state_path) {
+                warn!("Unable to commit playlist state: {e}");
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                debug!(
+                    "Saved playlist state ({} songs) to {:?}",
+                    snapshot.songs.len(),
+                    &state_path
+                );
+            }
+        }
+        Err(e) => warn!("Unable to serialize playlist state: {e}"),
+    }
+}
+
+pub fn store_playlist(queue: &Queue) {
+    if queue.is_empty() {
+        clear_cached_playlist();
+        return;
+    }
+
+    let generation = PLAYLIST_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let snapshot = snapshot_playlist(queue);
+    thread::spawn(move || {
+        write_playlist_snapshot(&snapshot, generation);
+    });
+}
+
+pub fn store_playlist_sync(queue: &Queue) {
+    if queue.is_empty() {
+        clear_cached_playlist();
+        return;
+    }
+
+    let generation = PLAYLIST_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let snapshot = snapshot_playlist(queue);
+    write_playlist_snapshot(&snapshot, generation);
+}
+
+pub fn clear_cached_playlist() {
+    PLAYLIST_GENERATION.fetch_add(1, AtomicOrdering::SeqCst);
+    let _guard = PLAYLIST_SAVE_LOCK.lock().unwrap();
+    for path in [playlist_state_path(), playlist_pls_path()] {
+        if path.exists() {
+            if let Err(e) = fs::remove_file(&path) {
+                debug!("Unable to remove cached playlist {:?}: {e}", &path);
+            }
+        }
+    }
+}
+
+pub fn load_playlist_snapshot() -> Option<RestoredPlaylist> {
+    let state_path = playlist_state_path();
+    let content = match fs::read(&state_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            debug!("Unable to read playlist state {:?}: {e}", &state_path);
+            return None;
+        }
+    };
+
+    let root: serde_json::Value = match serde_json::from_slice(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("Unable to parse playlist state {:?}: {e}", &state_path);
+            return None;
+        }
+    };
+
+    let songs_arr = root.get("songs")?.as_array()?;
+    if songs_arr.is_empty() {
+        return None;
+    }
+
+    let mut palettes: HashMap<String, Vec<gdk::RGBA>> = HashMap::new();
+    if let Some(palettes_obj) = root.get("palettes").and_then(|v| v.as_object()) {
+        for (cuuid, colors_val) in palettes_obj {
+            if let Some(colors_arr) = colors_val.as_array() {
+                let colors: Vec<gdk::RGBA> = colors_arr
+                    .iter()
+                    .filter_map(|c| {
+                        let arr = c.as_array()?;
+                        if arr.len() < 4 {
+                            return None;
+                        }
+                        Some(gdk::RGBA::new(
+                            arr[0].as_f64()? as f32,
+                            arr[1].as_f64()? as f32,
+                            arr[2].as_f64()? as f32,
+                            arr[3].as_f64()? as f32,
+                        ))
+                    })
+                    .collect();
+                if !colors.is_empty() {
+                    palettes.insert(cuuid.clone(), colors);
+                }
+            }
+        }
+    }
+
+    let current_uri = root
+        .get("current_uri")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let library_folder = root
+        .get("library_folder")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let repeat_mode = match root.get("repeat_mode").and_then(|v| v.as_str()) {
+        Some("repeat-all") => RepeatMode::RepeatAll,
+        Some("repeat-one") => RepeatMode::RepeatOne,
+        _ => RepeatMode::Consecutive,
+    };
+
+    let shuffled = root
+        .get("shuffled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut songs = Vec::with_capacity(songs_arr.len());
+    let mut current_index = None;
+
+    for entry in songs_arr {
+        let uri = match entry.get("uri").and_then(|v| v.as_str()) {
+            Some(u) if !u.is_empty() => u,
+            _ => continue,
+        };
+        let artist = entry
+            .get("artist")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let title = entry
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let album = entry
+            .get("album")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let duration = entry.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
+        let uuid = entry
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let cover_uuid = entry
+            .get("cover_uuid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let palette = cover_uuid.as_ref().and_then(|cu| palettes.get(cu).cloned());
+
+        if current_index.is_none() {
+            if let Some(ref cur) = current_uri {
+                if cur == uri {
+                    current_index = Some(songs.len() as u32);
+                }
+            }
+        }
+
+        songs.push(Song::from_cached(
+            uri, artist, title, album, duration, uuid, cover_uuid, palette,
+        ));
+    }
+
+    if songs.is_empty() {
+        return None;
+    }
+
+    Some(RestoredPlaylist {
+        songs,
+        current_index,
+        library_folder,
+        repeat_mode,
+        shuffled,
+    })
+}
+
 pub fn load_cached_songs() -> Option<Vec<gio::File>> {
-    let mut pls_cache = glib::user_cache_dir();
-    pls_cache.push("amberol");
-    pls_cache.push("playlists");
-    pls_cache.push("current.pls");
+    let pls_cache = playlist_pls_path();
 
     let pls = glib::KeyFile::new();
     if let Err(e) = pls.load_from_file(&pls_cache, glib::KeyFileFlags::NONE) {
@@ -300,10 +596,5 @@ pub fn load_cached_songs() -> Option<Vec<gio::File>> {
 }
 
 pub fn has_cached_playlist() -> bool {
-    let mut pls_cache = glib::user_cache_dir();
-    pls_cache.push("amberol");
-    pls_cache.push("playlists");
-    pls_cache.push("current.pls");
-
-    pls_cache.exists()
+    playlist_state_path().exists() || playlist_pls_path().exists()
 }

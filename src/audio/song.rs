@@ -32,6 +32,7 @@ pub struct SongData {
     album: Option<String>,
     cover_art: Option<CoverArt>,
     cover_uuid: Option<String>,
+    cached_palette: Option<Vec<gdk::RGBA>>,
     uuid: Option<String>,
     duration: u64,
     file: gio::File,
@@ -75,7 +76,7 @@ impl SongData {
             return Some(cover.palette());
         }
 
-        None
+        self.cached_palette.as_ref()
     }
 
     pub fn cover_cache(&self) -> Option<&PathBuf> {
@@ -194,9 +195,34 @@ impl SongData {
             album,
             cover_art,
             cover_uuid,
+            cached_palette: None,
             uuid,
             duration,
             file,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cached(
+        uri: &str,
+        artist: Option<String>,
+        title: Option<String>,
+        album: Option<String>,
+        duration: u64,
+        uuid: Option<String>,
+        cover_uuid: Option<String>,
+        cached_palette: Option<Vec<gdk::RGBA>>,
+    ) -> Self {
+        SongData {
+            artist,
+            title,
+            album,
+            cover_art: None,
+            cover_uuid,
+            cached_palette,
+            uuid,
+            duration,
+            file: gio::File::for_uri(uri),
         }
     }
 
@@ -217,6 +243,7 @@ impl Default for SongData {
             album: Some("Invalid Album".to_string()),
             cover_art: None,
             cover_uuid: None,
+            cached_palette: None,
             uuid: None,
             duration: 0,
             file: gio::File::for_path("/does-not-exist"),
@@ -232,6 +259,7 @@ mod imp {
         pub data: RefCell<SongData>,
         pub playing: Cell<bool>,
         pub selected: Cell<bool>,
+        pub cover_loaded: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -265,6 +293,7 @@ mod imp {
                     let obj = self.obj();
                     if let Ok(p) = value.get::<&str>() {
                         self.data.replace(SongData::from_uri(p));
+                        self.cover_loaded.set(true);
                         obj.notify("artist");
                         obj.notify("title");
                         obj.notify("album");
@@ -323,6 +352,55 @@ impl Song {
         glib::Object::new()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cached(
+        uri: &str,
+        artist: Option<String>,
+        title: Option<String>,
+        album: Option<String>,
+        duration: u64,
+        uuid: Option<String>,
+        cover_uuid: Option<String>,
+        cached_palette: Option<Vec<gdk::RGBA>>,
+    ) -> Self {
+        let song = Song::empty();
+        let has_cover = cover_uuid.is_some();
+        song.imp().data.replace(SongData::from_cached(
+            uri,
+            artist,
+            title,
+            album,
+            duration,
+            uuid,
+            cover_uuid,
+            cached_palette,
+        ));
+        song.imp().cover_loaded.set(!has_cover);
+        song
+    }
+
+    fn ensure_cover_loaded(&self) {
+        if self.imp().cover_loaded.get() {
+            return;
+        }
+        self.imp().cover_loaded.set(true);
+
+        let (cover_uuid, cached_palette) = {
+            let data = self.imp().data.borrow();
+            (data.cover_uuid.clone(), data.cached_palette.clone())
+        };
+
+        if let Some(cover_uuid) = cover_uuid {
+            let loaded = {
+                let mut cover_cache = CoverCache::global().lock().unwrap();
+                cover_cache.load_cached(&cover_uuid, cached_palette.as_deref())
+            };
+            if let Some(cover_art) = loaded {
+                self.imp().data.borrow_mut().cover_art = Some(cover_art);
+            }
+        }
+    }
+
     pub fn equals(&self, other: &Self) -> bool {
         if self.uuid().is_some() && other.uuid().is_some() {
             self.uuid() == other.uuid()
@@ -356,15 +434,38 @@ impl Song {
         }
     }
 
+    pub fn raw_artist(&self) -> Option<String> {
+        self.imp().data.borrow().artist().map(|s| s.to_string())
+    }
+
+    pub fn raw_title(&self) -> Option<String> {
+        self.imp().data.borrow().title().map(|s| s.to_string())
+    }
+
+    pub fn raw_album(&self) -> Option<String> {
+        self.imp().data.borrow().album().map(|s| s.to_string())
+    }
+
+    pub fn cached_or_loaded_palette(&self) -> Option<Vec<gdk::RGBA>> {
+        self.imp().data.borrow().cover_palette().cloned()
+    }
+
     pub fn cover_texture(&self) -> Option<gdk::Texture> {
+        self.ensure_cover_loaded();
         self.imp().data.borrow().cover_texture().cloned()
     }
 
     pub fn cover_color(&self) -> Option<gdk::RGBA> {
-        self.imp().data.borrow().cover_palette().map(|p| p[0])
+        self.ensure_cover_loaded();
+        self.imp()
+            .data
+            .borrow()
+            .cover_palette()
+            .and_then(|p| p.first().copied())
     }
 
     pub fn cover_palette(&self) -> Option<Vec<gdk::RGBA>> {
+        self.ensure_cover_loaded();
         self.imp().data.borrow().cover_palette().cloned()
     }
 
@@ -373,6 +474,7 @@ impl Song {
     }
 
     pub fn cover_cache(&self) -> Option<PathBuf> {
+        self.ensure_cover_loaded();
         self.imp().data.borrow().cover_cache().cloned()
     }
 

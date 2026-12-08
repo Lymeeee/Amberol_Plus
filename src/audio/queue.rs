@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2022  Emmanuele Bassi
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 
@@ -20,6 +20,7 @@ mod imp {
         pub repeat_mode: Cell<RepeatMode>,
         pub current_pos: Cell<Option<u32>>,
         pub shuffled: Cell<bool>,
+        pub library_folder: RefCell<Option<String>>,
     }
 
     #[glib::object_subclass]
@@ -37,6 +38,7 @@ mod imp {
                 repeat_mode: Cell::new(RepeatMode::default()),
                 current_pos: Cell::new(None),
                 shuffled: Cell::new(false),
+                library_folder: RefCell::new(None),
             }
         }
     }
@@ -90,6 +92,28 @@ impl Queue {
 
     pub fn model(&self) -> &gio::ListModel {
         self.imp().model.as_ref()
+    }
+
+    pub fn library_folder(&self) -> Option<String> {
+        self.imp().library_folder.borrow().clone()
+    }
+
+    pub fn set_library_folder(&self, folder_uri: Option<String>) {
+        self.imp().library_folder.replace(folder_uri);
+    }
+
+    pub fn songs(&self) -> Vec<Song> {
+        let store = &self.imp().store;
+        let n = store.n_items();
+        let mut songs = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            if let Some(item) = store.item(i) {
+                if let Ok(song) = item.downcast::<Song>() {
+                    songs.push(song);
+                }
+            }
+        }
+        songs
     }
 
     pub fn song_at(&self, pos: u32) -> Option<Song> {
