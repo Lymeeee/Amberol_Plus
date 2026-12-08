@@ -40,7 +40,7 @@ jobs:
       - name: Build Flatpak bundle
         run: |
           flatpak-builder --user --force-clean --repo=repo build-dir build-aux/io.bassi.Amberol.Plus.json
-          flatpak build-bundle --arch=${{ matrix.arch }} repo Amberol_Plus-${{ matrix.arch }}.flatpak io.bassi.Amberol.Devel --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+          flatpak build-bundle --arch=${{ matrix.arch }} repo Amberol_Plus-${{ matrix.arch }}.flatpak io.bassi.Amberol --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
 
       - name: Upload Flatpak artifact
         uses: actions/upload-artifact@v4
