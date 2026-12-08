@@ -48,3 +48,63 @@ jobs:
           name: Amberol_Plus-${{ matrix.arch }}
           path: Amberol_Plus-${{ matrix.arch }}.flatpak
           retention-days: 30
+
+  rpm:
+    name: Build Fedora 44 RPM (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: fedora:44
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y \
+            git \
+            tar \
+            gzip \
+            rpm-build \
+            rpmdevtools \
+            meson \
+            ninja-build \
+            gcc \
+            cargo \
+            rust \
+            blueprint-compiler \
+            gettext \
+            desktop-file-utils \
+            gdk-pixbuf2-devel \
+            gtk4-devel \
+            libadwaita-devel \
+            gstreamer1-devel \
+            gstreamer1-plugins-base-devel \
+            gstreamer1-plugins-bad-free-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build RPM package
+        run: |
+          rpmdev-setuptree
+          VERSION=$(grep -m1 '^Version:' build-aux/amberol-plus.spec | awk '{print $2}')
+          git config --global --add safe.directory "$PWD"
+          git archive --format=tar.gz --prefix="amberol-plus-${VERSION}/" HEAD \
+            -o "$HOME/rpmbuild/SOURCES/amberol-plus-${VERSION}.tar.gz"
+          rpmbuild -bb build-aux/amberol-plus.spec
+          mkdir -p rpm-out
+          cp "$HOME/rpmbuild/RPMS/${{ matrix.arch }}"/amberol-plus-*.rpm rpm-out/
+          ls -lh rpm-out/
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Amberol_Plus-rpm-fc44-${{ matrix.arch }}
+          path: rpm-out/*.rpm
+          retention-days: 30
