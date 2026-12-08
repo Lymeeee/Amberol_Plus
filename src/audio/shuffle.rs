@@ -139,6 +139,11 @@ impl ShuffleListModel {
     pub fn reshuffle(&self, anchor: u32) {
         if let Some(ref model) = *self.imp().model.borrow() {
             let n_songs = model.n_items();
+            if n_songs <= 1 {
+                self.imp().shuffle.replace(None);
+                return;
+            }
+            let anchor = anchor.min(n_songs - 1);
             let mut rng = rand::rng();
 
             let positions: Vec<u32> = if anchor == 0 {

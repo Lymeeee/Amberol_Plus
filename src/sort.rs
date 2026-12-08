@@ -15,11 +15,12 @@ mod imp {
     };
     use once_cell::sync::Lazy;
 
-    use crate::{audio::Song, utils::cmp_two_files};
+    use crate::audio::Song;
 
     #[derive(Default)]
     pub struct FuzzySorter {
         pub search: RefCell<Option<String>>,
+        pub matcher: SkimMatcherV2,
     }
 
     #[glib::object_subclass]
@@ -51,23 +52,27 @@ mod imp {
 
     impl SorterImpl for FuzzySorter {
         fn compare(&self, item1: &glib::Object, item2: &glib::Object) -> gtk::Ordering {
+            let search = self.search.borrow();
+            let Some(search) = search.as_deref() else {
+                return gtk::Ordering::Equal;
+            };
+
             let item1 = item1.downcast_ref::<Song>().unwrap();
             let item2 = item2.downcast_ref::<Song>().unwrap();
 
-            if let Some(search) = self.search.borrow().as_ref() {
-                let matcher = SkimMatcherV2::default();
-                let item1_key = item1.search_key();
-                let item2_key = item2.search_key();
-                let item1_score = matcher.fuzzy_match(&item1_key, search);
-                let item2_score = matcher.fuzzy_match(&item2_key, search);
-                item1_score.cmp(&item2_score).reverse().into()
-            } else {
-                cmp_two_files(None, &item1.file(), &item2.file()).into()
-            }
+            let item1_key = item1.search_key();
+            let item2_key = item2.search_key();
+            let item1_score = self.matcher.fuzzy_match(&item1_key, search);
+            let item2_score = self.matcher.fuzzy_match(&item2_key, search);
+            item1_score.cmp(&item2_score).reverse().into()
         }
 
         fn order(&self) -> gtk::SorterOrder {
-            gtk::SorterOrder::Partial
+            if self.search.borrow().is_none() {
+                gtk::SorterOrder::None
+            } else {
+                gtk::SorterOrder::Partial
+            }
         }
     }
 }
@@ -94,8 +99,9 @@ impl FuzzySorter {
     }
 
     pub fn set_search(&self, search: Option<String>) {
-        if *self.imp().search.borrow() != search {
-            *self.imp().search.borrow_mut() = search;
+        let normalized = search.filter(|s| !s.is_empty());
+        if *self.imp().search.borrow() != normalized {
+            *self.imp().search.borrow_mut() = normalized;
             self.changed(gtk::SorterChange::Different);
         }
     }

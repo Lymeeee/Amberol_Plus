@@ -31,6 +31,7 @@ Amberol Plus is a fork of [GNOME Amberol](https://gitlab.gnome.org/World/amberol
 - Replaces single-threaded main-loop loading with a multi-threaded work-stealing scanner (`std::thread` + `async_channel`, scaled to CPU core count) that parses audio tags in parallel while preserving directory sort order.
 - Defers cover image decoding and `color-thief` palette extraction until needed, dramatically speeding up initial library imports.
 - Deduplication uses `HashSet` lookups (`O(1)`) instead of linear queue scans (`O(n²)`).
+- **Instant Shuffle & List Updates**: When the search bar is empty, `FuzzyFilter` reports `FilterMatch::All` and `FuzzySorter` reports `SorterOrder::None` so GTK4 bypasses redundant `O(N log N)` fuzzy matching and sorting on shuffle/add/restore.
 
 ## 6. Native Fedora 44 RPM & Multi-Arch CI
 

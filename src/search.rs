@@ -20,6 +20,7 @@ mod imp {
     #[derive(Default)]
     pub struct FuzzyFilter {
         pub search: RefCell<Option<String>>,
+        pub matcher: SkimMatcherV2,
     }
 
     #[glib::object_subclass]
@@ -51,19 +52,22 @@ mod imp {
 
     impl FilterImpl for FuzzyFilter {
         fn strictness(&self) -> gtk::FilterMatch {
-            gtk::FilterMatch::Some
+            if self.search.borrow().is_none() {
+                gtk::FilterMatch::All
+            } else {
+                gtk::FilterMatch::Some
+            }
         }
 
         fn match_(&self, song: &glib::Object) -> bool {
-            let song = song.downcast_ref::<Song>().unwrap();
+            let search = self.search.borrow();
+            let Some(search) = search.as_deref() else {
+                return true;
+            };
 
-            if let Some(search) = self.search.borrow().as_ref() {
-                let key = song.search_key();
-                let matcher = SkimMatcherV2::default();
-                matcher.fuzzy_match(&key, search).is_some() || search.is_empty()
-            } else {
-                true
-            }
+            let song = song.downcast_ref::<Song>().unwrap();
+            let key = song.search_key();
+            self.matcher.fuzzy_match(&key, search).is_some()
         }
     }
 }
@@ -90,8 +94,9 @@ impl FuzzyFilter {
     }
 
     pub fn set_search(&self, search: Option<String>) {
-        if *self.imp().search.borrow() != search {
-            *self.imp().search.borrow_mut() = search.map(|x| x.to_lowercase());
+        let normalized = search.filter(|s| !s.is_empty()).map(|x| x.to_lowercase());
+        if *self.imp().search.borrow() != normalized {
+            *self.imp().search.borrow_mut() = normalized;
             self.changed(gtk::FilterChange::Different);
         }
     }
