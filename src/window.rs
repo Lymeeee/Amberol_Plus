@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     str::FromStr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use adw::subclass::prelude::*;
@@ -588,7 +588,7 @@ impl Window {
             }
 
             self.imp().restoring_playlist.set(false);
-            self.scroll_playlist_to_song();
+            self.scroll_playlist_to_song_when_ready();
 
             debug!(
                 "Restored playlist snapshot ({} songs) in {} ms",
@@ -906,7 +906,11 @@ impl Window {
                             utils::store_playlist(queue);
 
                             if new_songs.is_empty() && removed_songs.is_empty() {
-                                win.add_toast(i18n("No songs found"));
+                                if queue.is_empty() {
+                                    win.add_toast(i18n("No songs found"));
+                                } else {
+                                    win.add_toast(i18n("Playlist is up to date"));
+                                }
                             } else if !new_songs.is_empty() && removed_songs.is_empty() {
                                 let msg = ni18n_f(
                                     "Added one song",
@@ -1628,7 +1632,9 @@ impl Window {
     fn update_song(&self) {
         if let Some(player) = self.player() {
             let state = player.state();
-            self.scroll_playlist_to_song();
+            if !self.imp().restoring_playlist.get() {
+                self.scroll_playlist_to_song();
+            }
             self.update_playlist_time();
             self.update_title(state.current_song().as_ref());
             self.update_style(state.current_song().as_ref());
@@ -1718,15 +1724,41 @@ impl Window {
 
     fn scroll_playlist_to_song(&self) {
         let queue_view = self.imp().playlist_view.queue_view();
+        if !queue_view.is_mapped() || queue_view.height() <= 0 {
+            return;
+        }
         if let Some(player) = self.player() {
             if let Some(current_idx) = player.queue().current_song_index() {
                 debug!("Scrolling playlist to {}", current_idx);
-                queue_view
-                    .upcast_ref::<gtk::Widget>()
-                    .activate_action("list.scroll-to-item", Some(&current_idx.to_variant()))
-                    .expect("Failed to activate action");
+                queue_view.scroll_to(current_idx, gtk::ListScrollFlags::NONE, None);
             }
         }
+    }
+
+    fn scroll_playlist_to_song_when_ready(&self) {
+        let queue_view = self.imp().playlist_view.queue_view();
+        if queue_view.is_mapped() && queue_view.height() > 0 {
+            self.scroll_playlist_to_song();
+            return;
+        }
+
+        let win_weak = self.downgrade();
+        let mut attempts = 0u8;
+        glib::timeout_add_local(Duration::from_millis(30), move || {
+            attempts += 1;
+            let Some(win) = win_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let qv = win.imp().playlist_view.queue_view();
+            if qv.is_mapped() && qv.height() > 0 {
+                win.scroll_playlist_to_song();
+                glib::ControlFlow::Break
+            } else if attempts >= 20 || !win.playlist_visible() {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
     }
 
     fn setup_provider(&self) {
