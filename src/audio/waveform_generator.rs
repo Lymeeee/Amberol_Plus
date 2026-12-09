@@ -167,14 +167,15 @@ impl WaveformGenerator {
 
     fn generate_peaks(&self) {
         if let Some((pipeline, _bus_watch)) = self.imp().pipeline.take() {
-            // Stop any running pipeline, and ensure that we have nothing to
-            // report
+            // Stop any running pipeline off the main thread so slow storage
+            // I/O cannot stall the UI while switching songs.
             self.imp().peaks.replace(None);
-            pipeline.send_event(gst::event::Eos::new());
-            match pipeline.set_state(gst::State::Null) {
-                Ok(_) => {}
-                Err(err) => warn!("Unable to set existing pipeline to Null state: {}", err),
-            }
+            std::thread::spawn(move || {
+                pipeline.send_event(gst::event::Eos::new());
+                if let Err(err) = pipeline.set_state(gst::State::Null) {
+                    warn!("Unable to set existing pipeline to Null state: {}", err);
+                }
+            });
         }
 
         let song = match self.imp().song.borrow().as_ref() {
@@ -235,21 +236,25 @@ impl WaveformGenerator {
                     match msg.view() {
                         MessageView::Eos(..) => {
                             debug!("End of waveform stream");
-                            pipeline
-                                .set_state(gst::State::Null)
-                                .expect("Unable to set 'null' state");
+                            let _ = this.imp().pipeline.take();
+                            std::thread::spawn(move || {
+                                if let Err(err) = pipeline.set_state(gst::State::Null) {
+                                    warn!("Unable to set 'null' state: {}", err);
+                                }
+                            });
                             // We're done
-                            this.imp().pipeline.replace(None);
                             this.save_peaks();
                             return glib::ControlFlow::Break;
                         }
                         MessageView::Error(err) => {
                             warn!("Pipeline error: {:?}", err);
-                            pipeline
-                                .set_state(gst::State::Null)
-                                .expect("Unable to set 'null' state");
+                            let _ = this.imp().pipeline.take();
+                            std::thread::spawn(move || {
+                                if let Err(err) = pipeline.set_state(gst::State::Null) {
+                                    warn!("Unable to set 'null' state: {}", err);
+                                }
+                            });
                             // We're done
-                            this.imp().pipeline.replace(None);
                             this.save_peaks();
                             return glib::ControlFlow::Break;
                         }

@@ -21,6 +21,7 @@ mod imp {
         pub playback_state: Cell<PlaybackState>,
         pub position: Cell<u64>,
         pub current_song: RefCell<Option<Song>>,
+        pub song_cover_notify_id: RefCell<Option<glib::SignalHandlerId>>,
         pub volume: Cell<f64>,
     }
 
@@ -34,6 +35,7 @@ mod imp {
                 playback_state: Cell::new(PlaybackState::Stopped),
                 position: Cell::new(0),
                 current_song: RefCell::new(None),
+                song_cover_notify_id: RefCell::new(None),
                 volume: Cell::new(1.0),
             }
         }
@@ -153,7 +155,27 @@ impl PlayerState {
     }
 
     pub fn set_current_song(&self, song: Option<Song>) {
+        if let Some(id) = self.imp().song_cover_notify_id.take() {
+            if let Some(old_song) = self.imp().current_song.borrow().as_ref() {
+                old_song.disconnect(id);
+            }
+        }
+
+        let notify_id = song.as_ref().map(|s| {
+            s.connect_notify_local(
+                Some("cover"),
+                glib::clone!(
+                    #[weak(rename_to = state)]
+                    self,
+                    move |_, _| {
+                        state.notify("cover");
+                    }
+                ),
+            )
+        });
+
         self.imp().current_song.replace(song);
+        self.imp().song_cover_notify_id.replace(notify_id);
         self.imp().position.replace(0);
         self.notify("song");
         self.notify("title");

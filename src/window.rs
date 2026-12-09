@@ -1500,13 +1500,21 @@ impl Window {
                     if let Some(player) = win.player() {
                         let queue = player.queue();
 
-                        let mut real_pos = None;
-                        for i in 0..queue.model().n_items() {
-                            if let Some(item) = queue.model().item(i) {
-                                let s = item.downcast::<Song>().unwrap();
-                                if s.equals(&song) {
-                                    real_pos = Some(i);
-                                    break;
+                        let mut real_pos = queue
+                            .model()
+                            .item(pos)
+                            .and_then(|item| item.downcast::<Song>().ok())
+                            .filter(|s| s.equals(&song))
+                            .map(|_| pos);
+
+                        if real_pos.is_none() {
+                            for i in 0..queue.model().n_items() {
+                                if let Some(item) = queue.model().item(i) {
+                                    let s = item.downcast::<Song>().unwrap();
+                                    if s.equals(&song) {
+                                        real_pos = Some(i);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1638,6 +1646,7 @@ impl Window {
                 song_cover.album_image().set_cover(None);
                 song_cover.show_cover_image(false);
             }
+            self.update_style(state.current_song().as_ref());
         }
     }
 

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Mutex,
+    thread,
 };
 
 use gtk::{gdk, gio, glib, prelude::*};
@@ -35,9 +36,244 @@ impl CoverArt {
     }
 }
 
+pub enum CoverRequest {
+    Ready(CoverArt),
+    Missing,
+    Pending(async_channel::Receiver<Option<(CoverArt, String)>>),
+}
+
+struct CoverJob {
+    uuid: String,
+    cached_palette: Option<Vec<gdk::RGBA>>,
+    path: Option<PathBuf>,
+    generation: u64,
+}
+
+type CoverWaiter = async_channel::Sender<Option<(CoverArt, String)>>;
+
+fn cover_loader_sender() -> &'static async_channel::Sender<CoverJob> {
+    static SENDER: OnceCell<async_channel::Sender<CoverJob>> = OnceCell::new();
+
+    SENDER.get_or_init(|| {
+        let (tx, rx) = async_channel::unbounded::<CoverJob>();
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
+
+        for i in 0..workers {
+            let rx = rx.clone();
+            let _ = thread::Builder::new()
+                .name(format!("cover-loader-{}", i))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        let result = load_cover_blocking(
+                            &job.uuid,
+                            job.cached_palette.as_deref(),
+                            job.path.as_deref(),
+                        );
+
+                        let waiters = {
+                            let mut cache = CoverCache::global().lock().unwrap();
+                            if cache.generation != job.generation {
+                                None
+                            } else {
+                                match &result {
+                                    Some((art, actual_uuid)) => {
+                                        cache.entries.insert(job.uuid.clone(), art.clone());
+                                        if actual_uuid != &job.uuid {
+                                            cache.entries.insert(actual_uuid.clone(), art.clone());
+                                        }
+                                    }
+                                    None => {
+                                        cache.missing.insert(job.uuid.clone());
+                                    }
+                                }
+                                cache.in_flight.remove(&job.uuid)
+                            }
+                        };
+
+                        if let Some(waiters) = waiters {
+                            for waiter in waiters {
+                                let _ = waiter.send_blocking(result.clone());
+                            }
+                        }
+                    }
+                });
+        }
+
+        tx
+    })
+}
+
+fn load_cover_art_bytes(tag: &lofty::tag::Tag, path: Option<&Path>) -> Option<glib::Bytes> {
+    if let Some(picture) = tag.get_picture_type(lofty::picture::PictureType::CoverFront) {
+        debug!("Found CoverFront");
+        return Some(glib::Bytes::from(picture.data()));
+    } else {
+        // If we don't have a CoverFront picture, we fall back to Other
+        // and BandLogo types
+        for picture in tag.pictures() {
+            let cover_art = match picture.pic_type() {
+                lofty::picture::PictureType::Other => Some(glib::Bytes::from(picture.data())),
+                lofty::picture::PictureType::BandLogo => Some(glib::Bytes::from(picture.data())),
+                _ => None,
+            };
+
+            if cover_art.is_some() {
+                debug!("Found fallback");
+                return cover_art;
+            }
+        }
+    }
+
+    // We always favour the cover art in the song metadata because it's going
+    // to be in a hot cache; looking for a separate file will blow a bunch of
+    // caches out of the water, which will slow down loading the song into the
+    // playlist model
+    if let Some(p) = path {
+        let ext_cover_basename = ["Cover", "cover", "Folder", "folder"];
+        let ext_cover_ext = ["jpg", "png"];
+
+        for b in &ext_cover_basename {
+            for e in &ext_cover_ext {
+                let mut cover_file = PathBuf::from(p);
+                cover_file.push(format!("{}.{}", b, e));
+                debug!("Looking for external cover file: {:?}", &cover_file);
+
+                let f = gio::File::for_path(&cover_file);
+                if let Ok((res, _)) = f.load_bytes(None::<&gio::Cancellable>) {
+                    debug!("Loading cover from external cover file");
+                    return Some(res);
+                }
+            }
+        }
+    }
+
+    debug!("No cover art");
+
+    None
+}
+
+fn decode_and_cache_cover(uuid: &str, tag: &lofty::tag::Tag, path: &Path) -> Option<CoverArt> {
+    debug!("Loading cover art for UUID: {}", uuid);
+
+    let cover_art = load_cover_art_bytes(tag, path.parent());
+
+    // The pixel buffer for the cover art
+    let cover_pixbuf = if let Some(ref cover_art) = cover_art {
+        utils::load_cover_texture(cover_art)
+    } else {
+        None
+    };
+
+    // Cache the pixel buffer, so that the MPRIS controller can
+    // reference it later
+    let cache_path = if let Some(ref pixbuf) = cover_pixbuf {
+        utils::cache_cover_art(uuid, pixbuf)
+    } else {
+        None
+    };
+
+    // The texture we draw on screen
+    let texture = cover_pixbuf.as_ref().map(gdk::Texture::for_pixbuf);
+
+    // The color palette we use for styling the UI
+    let palette = if let Some(ref pixbuf) = cover_pixbuf {
+        utils::load_palette(pixbuf)
+    } else {
+        None
+    };
+
+    // We want both texture and palette
+    if let (Some(texture), Some(palette)) = (texture, palette) {
+        Some(CoverArt {
+            texture,
+            palette,
+            cache: cache_path,
+        })
+    } else {
+        None
+    }
+}
+
+fn load_cached_from_disk(uuid: &str, cached_palette: Option<&[gdk::RGBA]>) -> Option<CoverArt> {
+    let mut cache_path = glib::user_cache_dir();
+    cache_path.push("amberol");
+    cache_path.push("covers");
+    cache_path.push(format!("{}.png", uuid));
+
+    if !cache_path.exists() {
+        return None;
+    }
+
+    debug!("Loading cached cover art from {:?}", &cache_path);
+
+    let (texture, palette) = match cached_palette {
+        Some(p) if !p.is_empty() => {
+            let texture = gdk::Texture::from_filename(&cache_path).ok()?;
+            (texture, p.to_vec())
+        }
+        _ => {
+            let pixbuf = gdk_pixbuf::Pixbuf::from_file(&cache_path).ok()?;
+            let texture = gdk::Texture::for_pixbuf(&pixbuf);
+            let palette = utils::load_palette(&pixbuf)?;
+            (texture, palette)
+        }
+    };
+
+    Some(CoverArt {
+        texture,
+        palette,
+        cache: Some(cache_path),
+    })
+}
+
+fn load_from_audio_file(path: &Path) -> Option<(CoverArt, String)> {
+    use lofty::{prelude::TaggedFileExt, probe::Probe};
+
+    let file_probe = Probe::open(path).ok()?;
+    let tagged_file = file_probe.guess_file_type().ok()?.read().ok()?;
+
+    if let Some(tag) = tagged_file.primary_tag() {
+        let uuid = CoverCache::compute_uuid(path, tag);
+        if let Some(art) = decode_and_cache_cover(&uuid, tag, path) {
+            return Some((art, uuid));
+        }
+    } else {
+        for tag in tagged_file.tags() {
+            let uuid = CoverCache::compute_uuid(path, tag);
+            if let Some(art) = decode_and_cache_cover(&uuid, tag, path) {
+                return Some((art, uuid));
+            }
+        }
+    }
+
+    None
+}
+
+fn load_cover_blocking(
+    uuid: &str,
+    cached_palette: Option<&[gdk::RGBA]>,
+    path: Option<&Path>,
+) -> Option<(CoverArt, String)> {
+    if let Some(art) = load_cached_from_disk(uuid, cached_palette) {
+        return Some((art, uuid.to_string()));
+    }
+
+    if let Some(path) = path {
+        return load_from_audio_file(path);
+    }
+
+    None
+}
+
 #[derive(Debug)]
 pub struct CoverCache {
     entries: HashMap<String, CoverArt>,
+    missing: HashSet<String>,
+    in_flight: HashMap<String, Vec<CoverWaiter>>,
+    generation: u64,
 }
 
 impl CoverCache {
@@ -53,10 +289,14 @@ impl CoverCache {
     fn new() -> Self {
         CoverCache {
             entries: HashMap::new(),
+            missing: HashSet::new(),
+            in_flight: HashMap::new(),
+            generation: 0,
         }
     }
 
     fn add_entry(&mut self, uuid: &str, cover: CoverArt) -> &CoverArt {
+        self.missing.remove(uuid);
         self.entries.entry(uuid.to_string()).or_insert(cover)
     }
 
@@ -64,65 +304,37 @@ impl CoverCache {
         self.entries.get(uuid)
     }
 
-    fn load_cover_art(&self, tag: &lofty::tag::Tag, path: Option<&Path>) -> Option<glib::Bytes> {
-        if let Some(picture) = tag.get_picture_type(lofty::picture::PictureType::CoverFront) {
-            debug!("Found CoverFront");
-            return Some(glib::Bytes::from(picture.data()));
-        } else {
-            // If we don't have a CoverFront picture, we fall back to Other
-            // and BandLogo types
-            for picture in tag.pictures() {
-                let cover_art = match picture.pic_type() {
-                    lofty::picture::PictureType::Other => Some(glib::Bytes::from(picture.data())),
-                    lofty::picture::PictureType::BandLogo => {
-                        Some(glib::Bytes::from(picture.data()))
-                    }
-                    _ => None,
-                };
-
-                if cover_art.is_some() {
-                    debug!("Found fallback");
-                    return cover_art;
-                }
-            }
+    pub fn request_async(
+        uuid: String,
+        cached_palette: Option<Vec<gdk::RGBA>>,
+        path: Option<PathBuf>,
+    ) -> CoverRequest {
+        let mut cache = CoverCache::global().lock().unwrap();
+        if let Some(c) = cache.entries.get(&uuid) {
+            return CoverRequest::Ready(c.clone());
+        }
+        if cache.missing.contains(&uuid) {
+            return CoverRequest::Missing;
         }
 
-        // We always favour the cover art in the song metadata because it's going
-        // to be in a hot cache; looking for a separate file will blow a bunch of
-        // caches out of the water, which will slow down loading the song into the
-        // playlist model
-        if let Some(p) = path {
-            let ext_cover_basename = vec!["Cover", "cover", "Folder", "folder"];
-            let ext_cover_ext = vec!["jpg", "png"];
-
-            let ext_covers = ext_cover_basename
-                .iter()
-                .map(|&b| {
-                    ext_cover_ext
-                        .iter()
-                        .map(move |&e| format!("{}.{}", &b, &e))
-                        .collect::<Vec<_>>()
-                })
-                .fold(vec![], |mut v, mut dat| {
-                    v.append(&mut dat);
-                    v
-                });
-            for name in ext_covers {
-                let mut cover_file = PathBuf::from(p);
-                cover_file.push(name);
-                debug!("Looking for external cover file: {:?}", &cover_file);
-
-                let f = gio::File::for_path(&cover_file);
-                if let Ok((res, _)) = f.load_bytes(None::<&gio::Cancellable>) {
-                    debug!("Loading cover from external cover file");
-                    return Some(res);
-                }
-            }
+        let (tx, rx) = async_channel::bounded(1);
+        if let Some(waiters) = cache.in_flight.get_mut(&uuid) {
+            waiters.push(tx);
+            return CoverRequest::Pending(rx);
         }
 
-        debug!("No cover art");
+        let generation = cache.generation;
+        cache.in_flight.insert(uuid.clone(), vec![tx]);
+        drop(cache);
 
-        None
+        let _ = cover_loader_sender().send_blocking(CoverJob {
+            uuid,
+            cached_palette,
+            path,
+            generation,
+        });
+
+        CoverRequest::Pending(rx)
     }
 
     pub fn compute_uuid(path: &Path, tag: &lofty::tag::Tag) -> String {
@@ -178,119 +390,21 @@ impl CoverCache {
                 Some((c.clone(), uuid))
             }
             None => {
-                debug!("Loading cover art for UUID: {}", &uuid);
-
-                let cover_art = self.load_cover_art(tag, path.parent());
-
-                // The pixel buffer for the cover art
-                let cover_pixbuf = if let Some(ref cover_art) = cover_art {
-                    utils::load_cover_texture(cover_art)
-                } else {
-                    None
-                };
-
-                // Cache the pixel buffer, so that the MPRIS controller can
-                // reference it later
-                let cache_path = if let Some(ref pixbuf) = cover_pixbuf {
-                    utils::cache_cover_art(&uuid, pixbuf)
-                } else {
-                    None
-                };
-
-                // The texture we draw on screen
-                let texture = cover_pixbuf.as_ref().map(gdk::Texture::for_pixbuf);
-
-                // The color palette we use for styling the UI
-                let palette = if let Some(ref pixbuf) = cover_pixbuf {
-                    utils::load_palette(pixbuf)
-                } else {
-                    None
-                };
-
-                // We want both texture and palette
-                if texture.is_some() && palette.is_some() {
-                    let res = CoverArt {
-                        texture: texture.unwrap(),
-                        palette: palette.unwrap(),
-                        cache: cache_path,
-                    };
-
+                if let Some(res) = decode_and_cache_cover(&uuid, tag, path) {
                     self.add_entry(&uuid, res.clone());
-
                     Some((res, uuid))
                 } else {
+                    self.missing.insert(uuid);
                     None
                 }
             }
         }
-    }
-
-    pub fn load_cached(
-        &mut self,
-        uuid: &str,
-        cached_palette: Option<&[gdk::RGBA]>,
-    ) -> Option<CoverArt> {
-        if let Some(c) = self.entries.get(uuid) {
-            debug!("Found cover in memory cache for UUID '{}'", uuid);
-            return Some(c.clone());
-        }
-
-        let mut cache_path = glib::user_cache_dir();
-        cache_path.push("amberol");
-        cache_path.push("covers");
-        cache_path.push(format!("{}.png", uuid));
-
-        if !cache_path.exists() {
-            return None;
-        }
-
-        debug!("Loading cached cover art from {:?}", &cache_path);
-
-        let (texture, palette) = match cached_palette {
-            Some(p) if !p.is_empty() => {
-                let texture = gdk::Texture::from_filename(&cache_path).ok()?;
-                (texture, p.to_vec())
-            }
-            _ => {
-                let pixbuf = gdk_pixbuf::Pixbuf::from_file(&cache_path).ok()?;
-                let texture = gdk::Texture::for_pixbuf(&pixbuf);
-                let palette = utils::load_palette(&pixbuf)?;
-                (texture, palette)
-            }
-        };
-
-        let res = CoverArt {
-            texture,
-            palette,
-            cache: Some(cache_path),
-        };
-        self.add_entry(uuid, res.clone());
-
-        Some(res)
-    }
-
-    pub fn load_from_file(&mut self, path: &Path) -> Option<(CoverArt, String)> {
-        use lofty::{prelude::TaggedFileExt, probe::Probe};
-
-        let file_probe = Probe::open(path).ok()?;
-        let tagged_file = file_probe.guess_file_type().ok()?.read().ok()?;
-
-        if let Some(tag) = tagged_file.primary_tag() {
-            if let Some(res) = self.cover_art(path, tag) {
-                return Some(res);
-            }
-        } else {
-            for tag in tagged_file.tags() {
-                if let Some(res) = self.cover_art(path, tag) {
-                    return Some(res);
-                }
-            }
-        }
-
-        None
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.missing.clear();
+        self.in_flight.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 }

@@ -21,7 +21,7 @@ use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    audio::cover_cache::{CoverArt, CoverCache},
+    audio::cover_cache::{CoverArt, CoverCache, CoverRequest},
     i18n::i18n,
 };
 
@@ -260,6 +260,7 @@ mod imp {
         pub playing: Cell<bool>,
         pub selected: Cell<bool>,
         pub cover_loaded: Cell<bool>,
+        pub cover_loading: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -380,10 +381,9 @@ impl Song {
     }
 
     fn ensure_cover_loaded(&self) {
-        if self.imp().cover_loaded.get() {
+        if self.imp().cover_loaded.get() || self.imp().cover_loading.get() {
             return;
         }
-        self.imp().cover_loaded.set(true);
 
         let (cover_uuid, cached_palette, path) = {
             let data = self.imp().data.borrow();
@@ -394,27 +394,45 @@ impl Song {
             )
         };
 
-        let loaded = if let Some(ref cover_uuid) = cover_uuid {
-            let mut cover_cache = CoverCache::global().lock().unwrap();
-            if let Some(cover_art) = cover_cache.load_cached(cover_uuid, cached_palette.as_deref())
-            {
-                Some((cover_art, Some(cover_uuid.clone())))
-            } else if let Some(ref path) = path {
-                cover_cache
-                    .load_from_file(path)
-                    .map(|(art, uuid)| (art, Some(uuid)))
-            } else {
-                None
-            }
-        } else {
-            None
+        let Some(cover_uuid) = cover_uuid else {
+            self.imp().cover_loaded.set(true);
+            return;
         };
 
-        if let Some((cover_art, new_uuid)) = loaded {
-            let mut data = self.imp().data.borrow_mut();
-            data.cover_art = Some(cover_art);
-            if new_uuid.is_some() {
-                data.cover_uuid = new_uuid;
+        match CoverCache::request_async(cover_uuid, cached_palette, path) {
+            CoverRequest::Ready(cover_art) => {
+                self.imp().data.borrow_mut().cover_art = Some(cover_art);
+                self.imp().cover_loaded.set(true);
+            }
+            CoverRequest::Missing => {
+                self.imp().cover_loaded.set(true);
+            }
+            CoverRequest::Pending(rx) => {
+                self.imp().cover_loading.set(true);
+                let song_weak = self.downgrade();
+                glib::spawn_future_local(async move {
+                    match rx.recv().await {
+                        Ok(res) => {
+                            if let Some(song) = song_weak.upgrade() {
+                                song.imp().cover_loading.set(false);
+                                song.imp().cover_loaded.set(true);
+                                if let Some((cover_art, new_uuid)) = res {
+                                    {
+                                        let mut data = song.imp().data.borrow_mut();
+                                        data.cover_art = Some(cover_art);
+                                        data.cover_uuid = Some(new_uuid);
+                                    }
+                                    song.notify("cover");
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(song) = song_weak.upgrade() {
+                                song.imp().cover_loading.set(false);
+                            }
+                        }
+                    }
+                });
             }
         }
     }
