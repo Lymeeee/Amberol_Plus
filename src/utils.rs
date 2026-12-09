@@ -82,42 +82,39 @@ pub fn load_cover_texture(buffer: &glib::Bytes) -> Option<gdk_pixbuf::Pixbuf> {
 }
 
 pub fn cache_cover_art(uuid: &str, pixbuf: &gdk_pixbuf::Pixbuf) -> Option<PathBuf> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let mut cache_dir = glib::user_cache_dir();
     cache_dir.push("amberol");
     cache_dir.push("covers");
     glib::mkdir_with_parents(&cache_dir, 0o755);
 
-    cache_dir.push(format!("{}.png", &uuid));
-    let file = gio::File::for_path(&cache_dir);
-    match file.create(gio::FileCreateFlags::NONE, gio::Cancellable::NONE) {
-        Ok(stream) => {
-            debug!("Creating cover data cache at {:?}", &cache_dir);
-            pixbuf.save_to_streamv_async(
-                &stream,
-                "png",
-                &[("tEXt::Software", "amberol")],
-                gio::Cancellable::NONE,
-                move |res| {
-                    if let Err(e) = res {
-                        warn!("Unable to cache cover data: {}", e);
-                    }
-                },
-            );
+    let cache_path = cache_dir.join(format!("{}.png", uuid));
+    if let Ok(meta) = fs::metadata(&cache_path) {
+        if meta.len() > 0 {
+            return Some(cache_path);
+        }
+    }
+
+    let tmp_id = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = cache_dir.join(format!("{}.{}.tmp", uuid, tmp_id));
+    debug!("Creating cover data cache at {:?}", &cache_path);
+
+    match pixbuf.savev(&tmp_path, "png", &[("tEXt::Software", "amberol")]) {
+        Ok(()) => {
+            if let Err(e) = fs::rename(&tmp_path, &cache_path) {
+                warn!("Unable to commit cover data cache {:?}: {}", &cache_path, e);
+                let _ = fs::remove_file(&tmp_path);
+                return None;
+            }
+            Some(cache_path)
         }
         Err(e) => {
-            if let Some(file_error) = e.kind::<glib::FileError>() {
-                match file_error {
-                    glib::FileError::Exist => (),
-                    _ => {
-                        warn!("Unable to create cache file: {}", e);
-                        return None;
-                    }
-                };
-            }
+            warn!("Unable to cache cover data: {}", e);
+            let _ = fs::remove_file(&tmp_path);
+            None
         }
-    };
-
-    Some(cache_dir)
+    }
 }
 
 fn color_format(has_alpha: bool) -> ColorFormat {
