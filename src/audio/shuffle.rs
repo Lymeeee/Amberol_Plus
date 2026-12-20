@@ -161,13 +161,17 @@ impl ShuffleListModel {
                 before.extend(after);
                 before
             } else {
-                let mut before: Vec<u32> = (0..anchor).collect();
-                let mut after: Vec<u32> = (anchor + 1..n_songs).collect();
-                after.shuffle(&mut rng);
+                // Shuffle all tracks on both sides of the currently playing
+                // anchor so turning shuffle on always reorders the visible list.
+                let mut others: Vec<u32> = (0..n_songs).filter(|&i| i != anchor).collect();
+                others.shuffle(&mut rng);
 
-                before.push(anchor);
-                before.extend(after);
-                before
+                let (before, after) = others.split_at(anchor as usize);
+                let mut result = Vec::with_capacity(n_songs as usize);
+                result.extend_from_slice(before);
+                result.push(anchor);
+                result.extend_from_slice(after);
+                result
             };
 
             self.imp().shuffle.replace(Some(positions));

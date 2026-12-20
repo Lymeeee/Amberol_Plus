@@ -21,7 +21,7 @@ use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    audio::cover_cache::{CoverArt, CoverCache, CoverRequest},
+    audio::cover_cache::{CoverCache, CoverRequest},
     i18n::i18n,
 };
 
@@ -30,9 +30,9 @@ pub struct SongData {
     artist: Option<String>,
     title: Option<String>,
     album: Option<String>,
-    cover_art: Option<CoverArt>,
     cover_uuid: Option<String>,
     cached_palette: Option<Vec<gdk::RGBA>>,
+    cover_cache_path: Option<PathBuf>,
     uuid: Option<String>,
     duration: u64,
     file: gio::File,
@@ -63,28 +63,12 @@ impl SongData {
         self.duration
     }
 
-    pub fn cover_texture(&self) -> Option<&gdk::Texture> {
-        if let Some(cover) = &self.cover_art {
-            return Some(cover.texture());
-        }
-
-        None
-    }
-
     pub fn cover_palette(&self) -> Option<&Vec<gdk::RGBA>> {
-        if let Some(cover) = &self.cover_art {
-            return Some(cover.palette());
-        }
-
         self.cached_palette.as_ref()
     }
 
     pub fn cover_cache(&self) -> Option<&PathBuf> {
-        if let Some(cover) = &self.cover_art {
-            return cover.cache();
-        }
-
-        None
+        self.cover_cache_path.as_ref()
     }
 
     pub fn from_uri(uri: &str) -> Self {
@@ -120,21 +104,22 @@ impl SongData {
             }
         };
 
-        let mut cover_cache = CoverCache::global().lock().unwrap();
-
         let mut artist = None;
         let mut title = None;
         let mut album = None;
-        let mut cover_art = None;
         let mut cover_uuid = None;
+        let mut cached_palette = None;
+        let mut cover_cache_path = None;
         if let Some(tag) = tagged_file.primary_tag() {
             debug!("Found primary tag");
             artist = Some(tag.get_strings(ItemKey::TrackArtist).join(", "));
             title = tag.title().map(|s| s.to_string());
             album = tag.album().map(|s| s.to_string());
-            if let Some(res) = cover_cache.cover_art(&path, tag) {
-                cover_art = Some(res.0);
-                cover_uuid = Some(res.1);
+            if let Some((uuid, palette, cache_path)) = CoverCache::cache_cover_from_tag(&path, tag)
+            {
+                cover_uuid = Some(uuid);
+                cached_palette = palette;
+                cover_cache_path = cache_path;
             }
         } else {
             warn!("Unable to load primary tag for: {}", uri);
@@ -143,9 +128,12 @@ impl SongData {
                 artist = Some(tag.get_strings(ItemKey::TrackArtist).join(", "));
                 title = tag.title().map(|s| s.to_string());
                 album = tag.album().map(|s| s.to_string());
-                if let Some(res) = cover_cache.cover_art(&path, tag) {
-                    cover_art = Some(res.0);
-                    cover_uuid = Some(res.1);
+                if let Some((uuid, palette, cache_path)) =
+                    CoverCache::cache_cover_from_tag(&path, tag)
+                {
+                    cover_uuid = Some(uuid);
+                    cached_palette = palette;
+                    cover_cache_path = cache_path;
                 }
 
                 if artist.is_some() && title.is_some() {
@@ -193,9 +181,9 @@ impl SongData {
             artist,
             title,
             album,
-            cover_art,
             cover_uuid,
-            cached_palette: None,
+            cached_palette,
+            cover_cache_path,
             uuid,
             duration,
             file,
@@ -213,13 +201,17 @@ impl SongData {
         cover_uuid: Option<String>,
         cached_palette: Option<Vec<gdk::RGBA>>,
     ) -> Self {
+        let cover_cache_path = cover_uuid
+            .as_deref()
+            .map(CoverCache::disk_cache_path)
+            .filter(|p| p.exists());
         SongData {
             artist,
             title,
             album,
-            cover_art: None,
             cover_uuid,
             cached_palette,
+            cover_cache_path,
             uuid,
             duration,
             file: gio::File::for_uri(uri),
@@ -241,9 +233,9 @@ impl Default for SongData {
             artist: Some("Invalid Artist".to_string()),
             title: Some("Invalid Title".to_string()),
             album: Some("Invalid Album".to_string()),
-            cover_art: None,
             cover_uuid: None,
             cached_palette: None,
+            cover_cache_path: None,
             uuid: None,
             duration: 0,
             file: gio::File::for_path("/does-not-exist"),
@@ -294,7 +286,7 @@ mod imp {
                     let obj = self.obj();
                     if let Ok(p) = value.get::<&str>() {
                         self.data.replace(SongData::from_uri(p));
-                        self.cover_loaded.set(true);
+                        self.cover_loaded.set(false);
                         obj.notify("artist");
                         obj.notify("title");
                         obj.notify("album");
@@ -380,11 +372,7 @@ impl Song {
         song
     }
 
-    fn ensure_cover_loaded(&self) {
-        if self.imp().cover_loaded.get() || self.imp().cover_loading.get() {
-            return;
-        }
-
+    fn ensure_cover_loaded(&self) -> Option<gdk::Texture> {
         let (cover_uuid, cached_palette, path) = {
             let data = self.imp().data.borrow();
             (
@@ -396,16 +384,44 @@ impl Song {
 
         let Some(cover_uuid) = cover_uuid else {
             self.imp().cover_loaded.set(true);
-            return;
+            return None;
         };
+
+        if let Some(cover_art) = CoverCache::lookup_cached(&cover_uuid) {
+            {
+                let mut data = self.imp().data.borrow_mut();
+                if data.cached_palette.is_none() {
+                    data.cached_palette = Some(cover_art.palette().clone());
+                }
+                if data.cover_cache_path.is_none() {
+                    data.cover_cache_path = cover_art.cache().cloned();
+                }
+            }
+            self.imp().cover_loaded.set(true);
+            return Some(cover_art.texture().clone());
+        }
+
+        if self.imp().cover_loading.get() {
+            return None;
+        }
 
         match CoverCache::request_async(cover_uuid, cached_palette, path) {
             CoverRequest::Ready(cover_art) => {
-                self.imp().data.borrow_mut().cover_art = Some(cover_art);
+                {
+                    let mut data = self.imp().data.borrow_mut();
+                    if data.cached_palette.is_none() {
+                        data.cached_palette = Some(cover_art.palette().clone());
+                    }
+                    if data.cover_cache_path.is_none() {
+                        data.cover_cache_path = cover_art.cache().cloned();
+                    }
+                }
                 self.imp().cover_loaded.set(true);
+                Some(cover_art.texture().clone())
             }
             CoverRequest::Missing => {
                 self.imp().cover_loaded.set(true);
+                None
             }
             CoverRequest::Pending(rx) => {
                 self.imp().cover_loading.set(true);
@@ -419,10 +435,19 @@ impl Song {
                                 if let Some((cover_art, new_uuid)) = res {
                                     {
                                         let mut data = song.imp().data.borrow_mut();
-                                        data.cover_art = Some(cover_art);
                                         data.cover_uuid = Some(new_uuid);
+                                        if data.cached_palette.is_none() {
+                                            data.cached_palette =
+                                                Some(cover_art.palette().clone());
+                                        }
+                                        if data.cover_cache_path.is_none() {
+                                            data.cover_cache_path = cover_art.cache().cloned();
+                                        }
                                     }
+                                    // Keep cover_art alive while notify("cover") synchronously
+                                    // reads it back from the bounded LRU cache.
                                     song.notify("cover");
+                                    drop(cover_art);
                                 }
                             }
                         }
@@ -433,6 +458,7 @@ impl Song {
                         }
                     }
                 });
+                None
             }
         }
     }
@@ -487,12 +513,13 @@ impl Song {
     }
 
     pub fn cover_texture(&self) -> Option<gdk::Texture> {
-        self.ensure_cover_loaded();
-        self.imp().data.borrow().cover_texture().cloned()
+        self.ensure_cover_loaded()
     }
 
     pub fn cover_color(&self) -> Option<gdk::RGBA> {
-        self.ensure_cover_loaded();
+        if self.imp().data.borrow().cover_palette().is_none() {
+            let _ = self.ensure_cover_loaded();
+        }
         self.imp()
             .data
             .borrow()
@@ -501,7 +528,9 @@ impl Song {
     }
 
     pub fn cover_palette(&self) -> Option<Vec<gdk::RGBA>> {
-        self.ensure_cover_loaded();
+        if self.imp().data.borrow().cover_palette().is_none() {
+            let _ = self.ensure_cover_loaded();
+        }
         self.imp().data.borrow().cover_palette().cloned()
     }
 
@@ -510,7 +539,9 @@ impl Song {
     }
 
     pub fn cover_cache(&self) -> Option<PathBuf> {
-        self.ensure_cover_loaded();
+        if self.imp().data.borrow().cover_cache().is_none() {
+            let _ = self.ensure_cover_loaded();
+        }
         self.imp().data.borrow().cover_cache().cloned()
     }
 
