@@ -43,10 +43,13 @@ pub use controller::Controller;
 mod cover_cache;
 pub use cover_cache::CoverCache;
 
+mod device_monitor;
+pub use device_monitor::{AudioDeviceMonitor, AudioOutputDevice};
+
 mod equalizer;
 pub use equalizer::{
-    EqualizerSettings, EQ_BAND_COUNT, EQ_BAND_LABELS, EQ_FREQUENCIES, EQ_MAX_GAIN_DB,
-    EQ_MIN_GAIN_DB, EQ_PRESETS,
+    EqualizerProfileStore, EqualizerSettings, EQ_BAND_COUNT, EQ_BAND_LABELS, EQ_FREQUENCIES,
+    EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB, EQ_PRESETS,
 };
 
 mod inhibit_controller;

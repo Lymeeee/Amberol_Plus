@@ -7,7 +7,7 @@ using Adw 1;
 template $AmberolEqualizerDialog: Adw.Dialog {
   title: _("Equalizer");
   content-width: 540;
-  content-height: 410;
+  content-height: 480;
 
   child: Adw.ToolbarView {
     [top]
@@ -29,7 +29,7 @@ template $AmberolEqualizerDialog: Adw.Dialog {
       }
     }
 
-    content: Box content_box {
+    content: Box {
       orientation: vertical;
       spacing: 16;
       margin-start: 18;
@@ -38,6 +38,15 @@ template $AmberolEqualizerDialog: Adw.Dialog {
       margin-bottom: 18;
 
       Adw.PreferencesGroup {
+        Adw.ActionRow device_row {
+          title: _("Output Device");
+
+          [prefix]
+          Image device_icon {
+            icon-name: "audio-speakers-symbolic";
+          }
+        }
+
         Adw.ComboRow preset_row {
           title: _("Preset");
         }

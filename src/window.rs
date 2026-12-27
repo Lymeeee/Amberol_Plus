@@ -17,7 +17,10 @@ use gtk::{gdk, gio, glib, prelude::*, CompositeTemplate};
 use log::debug;
 
 use crate::{
-    audio::{AudioPlayer, EqualizerSettings, RepeatMode, Song},
+    audio::{
+        AudioDeviceMonitor, AudioOutputDevice, AudioPlayer, EqualizerProfileStore,
+        EqualizerSettings, RepeatMode, Song,
+    },
     config::APPLICATION_ID,
     drag_overlay::DragOverlay,
     equalizer_dialog::EqualizerDialog,
@@ -89,6 +92,10 @@ mod imp {
         pub playlist_search: Cell<bool>,
         pub restoring_playlist: Cell<bool>,
         pub equalizer_settings: RefCell<EqualizerSettings>,
+        pub equalizer_profiles: RefCell<EqualizerProfileStore>,
+        pub active_output_device: RefCell<Option<AudioOutputDevice>>,
+        pub device_monitor: RefCell<Option<AudioDeviceMonitor>>,
+        pub equalizer_dialog: glib::WeakRef<EqualizerDialog>,
 
         pub playlist_filtermodel: RefCell<Option<gio::ListModel>>,
 
@@ -292,6 +299,10 @@ mod imp {
                 restoring_playlist: Cell::new(false),
                 playlist_filtermodel: RefCell::default(),
                 equalizer_settings: RefCell::default(),
+                equalizer_profiles: RefCell::default(),
+                active_output_device: RefCell::default(),
+                device_monitor: RefCell::default(),
+                equalizer_dialog: glib::WeakRef::new(),
                 provider: gtk::CssProvider::new(),
                 settings: utils::settings_manager(),
                 notify_playing_id: RefCell::new(None),
@@ -1356,6 +1367,7 @@ impl Window {
             window.unbind_queue();
             window.unbind_state();
             window.unbind_waveform();
+            window.imp().device_monitor.replace(None);
 
             glib::Propagation::Proceed
         });
@@ -1381,16 +1393,20 @@ impl Window {
             self.action_set_enabled("queue.refresh-folder", queue.library_folder().is_some());
             self.action_set_enabled("win.equalizer", player.equalizer_available());
 
-            let eq_enabled = self.imp().settings.boolean("equalizer-enabled");
-            let eq_bands = self
-                .imp()
-                .settings
-                .value("equalizer-bands")
-                .get::<Vec<f64>>()
-                .unwrap_or_default();
-            let equalizer = EqualizerSettings::from_slice(eq_enabled, &eq_bands);
-            self.imp().equalizer_settings.replace(equalizer.clone());
-            player.set_equalizer(&equalizer);
+            let profiles_json = self.imp().settings.string("equalizer-device-profiles");
+            let profiles = EqualizerProfileStore::from_json(&profiles_json);
+            self.imp().equalizer_profiles.replace(profiles);
+
+            let monitor = AudioDeviceMonitor::new(clone!(
+                #[weak(rename_to = win)]
+                self,
+                move |device| {
+                    win.on_output_device_changed(device);
+                }
+            ));
+            let initial_device = monitor.current_device();
+            self.imp().device_monitor.replace(Some(monitor));
+            self.apply_profile_for_device(initial_device);
 
             self.imp()
                 .playback_control
@@ -1956,12 +1972,74 @@ impl Window {
         };
     }
 
+    fn legacy_equalizer_settings(&self) -> EqualizerSettings {
+        let imp = self.imp();
+        let eq_enabled = imp.settings.boolean("equalizer-enabled");
+        let eq_bands = imp
+            .settings
+            .value("equalizer-bands")
+            .get::<Vec<f64>>()
+            .unwrap_or_default();
+        EqualizerSettings::from_slice(eq_enabled, &eq_bands)
+    }
+
+    fn apply_profile_for_device(&self, device: Option<AudioOutputDevice>) {
+        let imp = self.imp();
+        imp.active_output_device.replace(device.clone());
+
+        let equalizer = if let Some(ref dev) = device {
+            let mut profiles = imp.equalizer_profiles.borrow_mut();
+            if let Some(saved) = profiles.get(&dev.id) {
+                saved.clone()
+            } else if profiles.is_empty() {
+                let legacy = self.legacy_equalizer_settings();
+                if legacy != EqualizerSettings::default() {
+                    profiles.set(&dev.id, &dev.name, legacy.clone());
+                    let json = profiles.to_json();
+                    let _ = imp.settings.set_string("equalizer-device-profiles", &json);
+                }
+                legacy
+            } else {
+                EqualizerSettings::default()
+            }
+        } else {
+            self.legacy_equalizer_settings()
+        };
+
+        imp.equalizer_settings.replace(equalizer.clone());
+        if let Some(p) = self.player() {
+            p.set_equalizer(&equalizer);
+        }
+
+        if let Some(dialog) = imp.equalizer_dialog.upgrade() {
+            dialog.update_state(device.as_ref(), &equalizer);
+        }
+    }
+
+    fn on_output_device_changed(&self, device: Option<AudioOutputDevice>) {
+        if *self.imp().active_output_device.borrow() != device {
+            debug!("Switching equalizer profile for output device: {:?}", &device);
+            self.apply_profile_for_device(device);
+        }
+    }
+
     pub fn set_equalizer_settings(&self, equalizer: EqualizerSettings) {
         let imp = self.imp();
 
         if *imp.equalizer_settings.borrow() != equalizer {
             if let Some(p) = self.player() {
                 p.set_equalizer(&equalizer);
+            }
+
+            if let Some(ref dev) = *imp.active_output_device.borrow() {
+                let mut profiles = imp.equalizer_profiles.borrow_mut();
+                profiles.set(&dev.id, &dev.name, equalizer.clone());
+                let json = profiles.to_json();
+                if imp.settings.string("equalizer-device-profiles").as_str() != json {
+                    imp.settings
+                        .set_string("equalizer-device-profiles", &json)
+                        .expect("Unable to store equalizer-device-profiles setting");
+                }
             }
 
             if imp.settings.boolean("equalizer-enabled") != equalizer.enabled {
@@ -1982,8 +2060,17 @@ impl Window {
     }
 
     fn show_equalizer(&self) {
+        if let Some(ref monitor) = *self.imp().device_monitor.borrow() {
+            let latest = monitor.refresh();
+            if *self.imp().active_output_device.borrow() != latest {
+                self.apply_profile_for_device(latest);
+            }
+        }
+
+        let device = self.imp().active_output_device.borrow().clone();
         let current = self.imp().equalizer_settings.borrow().clone();
         let dialog = EqualizerDialog::new(
+            device.as_ref(),
             &current,
             clone!(
                 #[weak(rename_to = win)]
@@ -1993,6 +2080,7 @@ impl Window {
                 }
             ),
         );
+        self.imp().equalizer_dialog.set(Some(&dialog));
         dialog.present(Some(self));
     }
 

@@ -3,15 +3,15 @@
 
 use std::cell::{Cell, RefCell};
 
-use adw::prelude::ComboRowExt;
+use adw::prelude::{ActionRowExt, ComboRowExt};
 use adw::subclass::prelude::*;
 use glib::clone;
 use gtk::{glib, prelude::*, CompositeTemplate};
 
 use crate::{
     audio::{
-        EqualizerSettings, EQ_BAND_COUNT, EQ_BAND_LABELS, EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB,
-        EQ_PRESETS,
+        AudioOutputDevice, EqualizerSettings, EQ_BAND_COUNT, EQ_BAND_LABELS, EQ_MAX_GAIN_DB,
+        EQ_MIN_GAIN_DB, EQ_PRESETS,
     },
     i18n::{i18n, i18n_f},
 };
@@ -54,11 +54,13 @@ mod imp {
         #[template_child]
         pub reset_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub device_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub device_icon: TemplateChild<gtk::Image>,
+        #[template_child]
         pub preset_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub bands_box: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub content_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub preamp_label: TemplateChild<gtk::Label>,
 
@@ -102,14 +104,35 @@ glib::wrapper! {
 }
 
 impl EqualizerDialog {
-    pub fn new<F>(initial: &EqualizerSettings, on_change: F) -> Self
+    pub fn new<F>(
+        device: Option<&AudioOutputDevice>,
+        initial: &EqualizerSettings,
+        on_change: F,
+    ) -> Self
     where
         F: Fn(EqualizerSettings) + 'static,
     {
         let dialog: Self = glib::Object::new();
         dialog.imp().on_change.replace(Some(Box::new(on_change)));
-        dialog.load_settings(initial);
+        dialog.update_state(device, initial);
         dialog
+    }
+
+    pub fn update_state(&self, device: Option<&AudioOutputDevice>, settings: &EqualizerSettings) {
+        self.update_device_row(device);
+        self.load_settings(settings);
+    }
+
+    fn update_device_row(&self, device: Option<&AudioOutputDevice>) {
+        let imp = self.imp();
+        if let Some(dev) = device {
+            imp.device_row.set_subtitle(&dev.name);
+            imp.device_icon.set_icon_name(Some(&dev.icon_name));
+        } else {
+            imp.device_row.set_subtitle(&i18n("Default Output"));
+            imp.device_icon
+                .set_icon_name(Some("audio-speakers-symbolic"));
+        }
     }
 
     fn setup_ui(&self) {
@@ -328,7 +351,9 @@ impl EqualizerDialog {
 
     fn update_sensitivity(&self, enabled: bool) {
         let imp = self.imp();
-        imp.content_box.set_sensitive(enabled);
+        imp.preset_row.set_sensitive(enabled);
+        imp.bands_box.set_sensitive(enabled);
+        imp.preamp_label.set_sensitive(enabled);
         imp.reset_button.set_sensitive(enabled);
     }
 

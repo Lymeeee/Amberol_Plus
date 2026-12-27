@@ -537,8 +537,16 @@ msgid "Reset Equalizer"
 msgstr "重置均衡器"
 
 #: src/gtk/equalizer-dialog.blp:40
+msgid "Output Device"
+msgstr "输出设备"
+
+#: src/gtk/equalizer-dialog.blp:49
 msgid "Preset"
 msgstr "预设"
+
+#: src/equalizer_dialog.rs:124
+msgid "Default Output"
+msgstr "默认输出"
 
 #: src/gtk/shortcuts-dialog.blp:95
 msgctxt "shortcut window"

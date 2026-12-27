@@ -37,6 +37,7 @@ features = ["v1_5"]
 [dependencies.gst]
 package = "gstreamer"
 version = "0.25"
+features = ["v1_20"]
 
 [dependencies.gst-audio]
 package = "gstreamer-audio"

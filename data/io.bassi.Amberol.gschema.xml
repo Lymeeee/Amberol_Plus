@@ -16,6 +16,9 @@
 	  <key name="equalizer-bands" type="ad">
 	    <default>[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]</default>
 	  </key>
+	  <key name="equalizer-device-profiles" type="s">
+	    <default>'{}'</default>
+	  </key>
 	  <key name="background-play" type="b">
 	    <default>true</default>
 	  </key>

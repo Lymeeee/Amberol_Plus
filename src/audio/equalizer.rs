@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026  Amberol Plus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::HashMap;
+
 pub const EQ_BAND_COUNT: usize = 9;
 pub const EQ_MIN_GAIN_DB: f64 = -10.0;
 pub const EQ_MAX_GAIN_DB: f64 = 10.0;
@@ -123,5 +125,76 @@ impl EqualizerSettings {
         } else {
             10.0_f64.powf(db / 20.0)
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EqualizerProfileStore {
+    profiles: HashMap<String, (String, EqualizerSettings)>,
+}
+
+impl EqualizerProfileStore {
+    pub fn from_json(raw: &str) -> Self {
+        let mut profiles = HashMap::new();
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw)
+        else {
+            return Self { profiles };
+        };
+
+        for (device_id, entry) in map {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&device_id)
+                .to_string();
+            let enabled = obj
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let gains: Vec<f64> = obj
+                .get("gains")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            profiles.insert(
+                device_id,
+                (name, EqualizerSettings::from_slice(enabled, &gains)),
+            );
+        }
+
+        Self { profiles }
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut map = serde_json::Map::with_capacity(self.profiles.len());
+        for (device_id, (name, settings)) in &self.profiles {
+            map.insert(
+                device_id.clone(),
+                serde_json::json!({
+                    "name": name,
+                    "enabled": settings.enabled,
+                    "gains": settings.gains.as_slice(),
+                }),
+            );
+        }
+        serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+
+    pub fn get(&self, device_id: &str) -> Option<&EqualizerSettings> {
+        self.profiles.get(device_id).map(|(_, settings)| settings)
+    }
+
+    pub fn set(&mut self, device_id: &str, device_name: &str, settings: EqualizerSettings) {
+        self.profiles.insert(
+            device_id.to_string(),
+            (device_name.to_string(), settings),
+        );
     }
 }
