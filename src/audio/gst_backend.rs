@@ -1,25 +1,36 @@
 // SPDX-FileCopyrightText: 2022  Emmanuele Bassi
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::{
+    cell::{Cell, RefCell},
+    str::FromStr,
+};
+
 use async_channel::Sender;
 use glib::clone;
 use gst::prelude::*;
 use gtk::glib;
 use log::{debug, error, warn};
 
-use crate::audio::{PlaybackAction, ReplayGainMode, SeekDirection};
+use crate::audio::{
+    EqualizerSettings, PlaybackAction, SeekDirection, EQ_BAND_COUNT, EQ_FREQUENCIES,
+};
 
 #[derive(Debug)]
 pub struct GstBackend {
     sender: Sender<PlaybackAction>,
     gst_player: gst_play::Play,
-    replaygain: Option<GstReplayGain>,
+    equalizer: Option<GstEqualizer>,
 }
 
 #[derive(Debug)]
-pub struct GstReplayGain {
-    rg_filter_bin: gst::Element,
-    rg_volume: gst::Element,
+struct GstEqualizer {
+    filter_bin: gst::Element,
+    preamp: gst::Element,
+    equalizer: gst::Element,
+    limiter: Option<gst::Element>,
+    applied_preamp_db: Cell<f64>,
+    applied_gains: RefCell<[f64; EQ_BAND_COUNT]>,
 }
 
 fn send_update_position(sender: &Sender<PlaybackAction>, clock: gst::ClockTime, notify: bool) {
@@ -29,43 +40,110 @@ fn send_update_position(sender: &Sender<PlaybackAction>, clock: gst::ClockTime, 
     }
 }
 
-impl GstReplayGain {
-    pub fn new() -> Result<GstReplayGain, Box<dyn std::error::Error>> {
-        let rg_volume = gst::ElementFactory::make_with_name("rgvolume", Some("rg volume"))?;
-        let rg_limiter = gst::ElementFactory::make_with_name("rglimiter", Some("rg limiter"))?;
+impl GstEqualizer {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let conv_in = gst::ElementFactory::make_with_name("audioconvert", Some("eq-conv-in"))?;
+        let capsfilter = gst::ElementFactory::make_with_name("capsfilter", Some("eq-caps"))?;
+        let float_caps = gst::Caps::from_str("audio/x-raw,format=F32LE")?;
+        capsfilter.set_property("caps", &float_caps);
 
-        let filter_bin = gst::Bin::builder().name("filter bin").build();
-        filter_bin.add(&rg_volume)?;
-        filter_bin.add(&rg_limiter)?;
-        rg_volume.link(&rg_limiter)?;
+        let preamp = gst::ElementFactory::make_with_name("volume", Some("eq-preamp"))?;
+        preamp.set_property("volume", 1.0_f64);
 
-        let pad_src = rg_limiter.static_pad("src").unwrap();
-        pad_src.set_active(true).unwrap();
-        let ghost_src = gst::GhostPad::with_target(&pad_src)?;
-        filter_bin.add_pad(&ghost_src)?;
+        let equalizer =
+            gst::ElementFactory::make_with_name("equalizer-nbands", Some("amberol-equalizer"))?;
+        equalizer.set_property("num-bands", EQ_BAND_COUNT as u32);
 
-        let pad_sink = rg_volume.static_pad("sink").unwrap();
+        if let Some(proxy) = equalizer.dynamic_cast_ref::<gst::ChildProxy>() {
+            for (idx, &freq) in EQ_FREQUENCIES.iter().enumerate() {
+                if let Some(band) = proxy.child_by_index(idx as u32) {
+                    let bandwidth = freq * std::f64::consts::FRAC_1_SQRT_2;
+                    band.set_property("freq", freq);
+                    band.set_property("bandwidth", bandwidth);
+                    band.set_property("gain", 0.0_f64);
+                }
+            }
+        } else {
+            return Err("equalizer-nbands does not implement GstChildProxy".into());
+        }
+
+        let limiter = gst::ElementFactory::make_with_name("rglimiter", Some("eq-limiter")).ok();
+        if let Some(ref lim) = limiter {
+            lim.set_property("enabled", false);
+        }
+
+        let conv_out = gst::ElementFactory::make_with_name("audioconvert", Some("eq-conv-out"))?;
+
+        let filter_bin = gst::Bin::builder().name("eq-filter-bin").build();
+        filter_bin.add(&conv_in)?;
+        filter_bin.add(&capsfilter)?;
+        filter_bin.add(&preamp)?;
+        filter_bin.add(&equalizer)?;
+        if let Some(ref lim) = limiter {
+            filter_bin.add(lim)?;
+        }
+        filter_bin.add(&conv_out)?;
+
+        conv_in.link(&capsfilter)?;
+        capsfilter.link(&preamp)?;
+        preamp.link(&equalizer)?;
+        if let Some(ref lim) = limiter {
+            equalizer.link(lim)?;
+            lim.link(&conv_out)?;
+        } else {
+            equalizer.link(&conv_out)?;
+        }
+
+        let pad_sink = conv_in.static_pad("sink").unwrap();
         pad_sink.set_active(true).unwrap();
         let ghost_sink = gst::GhostPad::with_target(&pad_sink)?;
         filter_bin.add_pad(&ghost_sink)?;
 
+        let pad_src = conv_out.static_pad("src").unwrap();
+        pad_src.set_active(true).unwrap();
+        let ghost_src = gst::GhostPad::with_target(&pad_src)?;
+        filter_bin.add_pad(&ghost_src)?;
+
         Ok(Self {
-            rg_filter_bin: filter_bin.upcast(),
-            rg_volume,
+            filter_bin: filter_bin.upcast(),
+            preamp,
+            equalizer,
+            limiter,
+            applied_preamp_db: Cell::new(0.0),
+            applied_gains: RefCell::new([0.0; EQ_BAND_COUNT]),
         })
     }
 
-    pub fn set_mode(&self, playbin: gst::Element, replaygain: ReplayGainMode) {
-        let identity = gst::ElementFactory::make_with_name("identity", None).unwrap();
+    fn apply(&self, settings: &EqualizerSettings) {
+        let target_preamp_db = settings.auto_preamp_db();
+        if (self.applied_preamp_db.get() - target_preamp_db).abs() > 1e-6 {
+            let linear = settings.auto_preamp_linear();
+            self.preamp.set_property("volume", linear);
+            self.applied_preamp_db.set(target_preamp_db);
+        }
 
-        let (filter, album_mode) = match replaygain {
-            ReplayGainMode::Album => (self.rg_filter_bin.as_ref(), true),
-            ReplayGainMode::Track => (self.rg_filter_bin.as_ref(), false),
-            ReplayGainMode::Off => (&identity, true),
-        };
+        let mut applied = self.applied_gains.borrow_mut();
 
-        self.rg_volume.set_property("album-mode", album_mode);
-        playbin.set_property("audio-filter", filter);
+        if let Some(proxy) = self.equalizer.dynamic_cast_ref::<gst::ChildProxy>() {
+            for idx in 0..EQ_BAND_COUNT {
+                let target = if settings.enabled {
+                    EqualizerSettings::clamp_gain(settings.gains[idx])
+                } else {
+                    0.0
+                };
+
+                if (applied[idx] - target).abs() > 1e-6 {
+                    if let Some(band) = proxy.child_by_index(idx as u32) {
+                        band.set_property("gain", target);
+                        applied[idx] = target;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref lim) = self.limiter {
+            lim.set_property("enabled", settings.enabled);
+        }
     }
 }
 
@@ -79,10 +157,23 @@ impl GstBackend {
         config.set_position_update_interval(250);
         gst_player.set_config(config).unwrap();
 
+        let equalizer = match GstEqualizer::new() {
+            Ok(eq) => {
+                gst_player
+                    .pipeline()
+                    .set_property("audio-filter", &eq.filter_bin);
+                Some(eq)
+            }
+            Err(err) => {
+                warn!("Unable to initialize 9-band equalizer: {err}");
+                None
+            }
+        };
+
         let res = Self {
             sender,
             gst_player,
-            replaygain: GstReplayGain::new().ok(),
+            equalizer,
         };
 
         res.setup_signals();
@@ -197,13 +288,13 @@ impl GstBackend {
         self.gst_player.set_volume(linear_volume);
     }
 
-    pub fn set_replaygain(&self, replaygain: ReplayGainMode) {
-        if let Some(ref r) = self.replaygain {
-            r.set_mode(self.gst_player.pipeline(), replaygain);
+    pub fn set_equalizer(&self, settings: &EqualizerSettings) {
+        if let Some(ref eq) = self.equalizer {
+            eq.apply(settings);
         }
     }
 
-    pub fn replaygain_available(&self) -> bool {
-        self.replaygain.is_some()
+    pub fn equalizer_available(&self) -> bool {
+        self.equalizer.is_some()
     }
 }

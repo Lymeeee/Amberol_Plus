@@ -143,6 +143,19 @@ volume > scale trough highlight { min-height: 12px; min-width: 12px; }
 
 volume > scale trough slider { opacity: 0; }
 
+.eq-card {
+  padding: 2px;
+}
+
+.eq-freq-label {
+  font-weight: 600;
+}
+
+.eq-scale {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
 @media (prefers-color-scheme: dark) {
   .main-window {
     --sidebar-bg-color: rgb(255 255 255 / 5.5%);

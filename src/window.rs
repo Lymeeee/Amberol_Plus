@@ -10,15 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use adw::prelude::AdwDialogExt;
 use adw::subclass::prelude::*;
 use glib::{clone, closure_local};
 use gtk::{gdk, gio, glib, prelude::*, CompositeTemplate};
 use log::debug;
 
 use crate::{
-    audio::{AudioPlayer, RepeatMode, ReplayGainMode, Song},
+    audio::{AudioPlayer, EqualizerSettings, RepeatMode, Song},
     config::APPLICATION_ID,
     drag_overlay::DragOverlay,
+    equalizer_dialog::EqualizerDialog,
     i18n::{i18n, i18n_k, ni18n_f, ni18n_k},
     playback_control::PlaybackControl,
     playlist_view::PlaylistView,
@@ -40,7 +42,7 @@ pub enum WindowMode {
 const ATTRIBUTE_HOST_PATH: &str = "xattr::document-portal.host-path";
 
 mod imp {
-    use glib::{ParamSpec, ParamSpecBoolean, ParamSpecEnum, Value};
+    use glib::{ParamSpec, ParamSpecBoolean, Value};
     use once_cell::sync::Lazy;
 
     use super::*;
@@ -86,7 +88,7 @@ mod imp {
         pub playlist_selection: Cell<bool>,
         pub playlist_search: Cell<bool>,
         pub restoring_playlist: Cell<bool>,
-        pub replaygain_mode: Cell<ReplayGainMode>,
+        pub equalizer_settings: RefCell<EqualizerSettings>,
 
         pub playlist_filtermodel: RefCell<Option<gio::ListModel>>,
 
@@ -244,7 +246,10 @@ mod imp {
             klass.install_property_action("queue.shuffle", "playlist-shuffled");
             klass.install_property_action("queue.select", "playlist-selection");
             klass.install_property_action("queue.search", "playlist-search");
-            klass.install_property_action("win.replaygain", "replaygain-mode");
+            klass.install_action("win.equalizer", None, move |win, _, _| {
+                debug!("Window::win.equalizer()");
+                win.show_equalizer();
+            });
 
             klass.install_action(
                 "win.skip-to",
@@ -286,7 +291,7 @@ mod imp {
                 playlist_search: Cell::new(false),
                 restoring_playlist: Cell::new(false),
                 playlist_filtermodel: RefCell::default(),
-                replaygain_mode: Cell::new(ReplayGainMode::default()),
+                equalizer_settings: RefCell::default(),
                 provider: gtk::CssProvider::new(),
                 settings: utils::settings_manager(),
                 notify_playing_id: RefCell::new(None),
@@ -316,7 +321,6 @@ mod imp {
                     ParamSpecBoolean::builder("playlist-visible").build(),
                     ParamSpecBoolean::builder("playlist-selection").build(),
                     ParamSpecBoolean::builder("playlist-search").build(),
-                    ParamSpecEnum::builder::<ReplayGainMode>("replaygain-mode").build(),
                 ]
             });
             PROPERTIES.as_ref()
@@ -329,7 +333,6 @@ mod imp {
                 "playlist-visible" => obj.set_playlist_visible(value.get::<bool>().unwrap()),
                 "playlist-selection" => obj.set_playlist_selection(value.get::<bool>().unwrap()),
                 "playlist-search" => obj.set_playlist_search(value.get::<bool>().unwrap()),
-                "replaygain-mode" => obj.set_replaygain(value.get::<ReplayGainMode>().unwrap()),
                 _ => unimplemented!(),
             }
         }
@@ -341,7 +344,6 @@ mod imp {
                 "playlist-visible" => obj.playlist_visible().to_value(),
                 "playlist-selection" => obj.playlist_selection().to_value(),
                 "playlist-search" => obj.playlist_search().to_value(),
-                "replaygain-mode" => obj.replaygain().to_value(),
                 _ => unimplemented!(),
             }
         }
@@ -1377,14 +1379,18 @@ impl Window {
             self.action_set_enabled("queue.select", !queue.is_empty());
             self.action_set_enabled("queue.shuffle", queue.n_songs() > 1);
             self.action_set_enabled("queue.refresh-folder", queue.library_folder().is_some());
-            self.action_set_enabled("win.replaygain", player.replaygain_available());
+            self.action_set_enabled("win.equalizer", player.equalizer_available());
 
-            let replaygain = self.imp().settings.enum_("replay-gain").into();
-            self.set_replaygain(replaygain);
-
-            // Manually set player state, because set_replaygain
-            // only updates player state when the value changes.
-            player.set_replaygain(replaygain);
+            let eq_enabled = self.imp().settings.boolean("equalizer-enabled");
+            let eq_bands = self
+                .imp()
+                .settings
+                .value("equalizer-bands")
+                .get::<Vec<f64>>()
+                .unwrap_or_default();
+            let equalizer = EqualizerSettings::from_slice(eq_enabled, &eq_bands);
+            self.imp().equalizer_settings.replace(equalizer.clone());
+            player.set_equalizer(&equalizer);
 
             self.imp()
                 .playback_control
@@ -1950,24 +1956,44 @@ impl Window {
         };
     }
 
-    pub fn set_replaygain(&self, replaygain: ReplayGainMode) {
+    pub fn set_equalizer_settings(&self, equalizer: EqualizerSettings) {
         let imp = self.imp();
 
-        if replaygain != imp.replaygain_mode.replace(replaygain) {
+        if *imp.equalizer_settings.borrow() != equalizer {
             if let Some(p) = self.player() {
-                p.set_replaygain(replaygain);
+                p.set_equalizer(&equalizer);
             }
-            self.imp()
-                .settings
-                .set_enum("replay-gain", replaygain.into())
-                .expect("Unable to store setting");
 
-            self.notify("replaygain-mode");
+            if imp.settings.boolean("equalizer-enabled") != equalizer.enabled {
+                imp.settings
+                    .set_boolean("equalizer-enabled", equalizer.enabled)
+                    .expect("Unable to store equalizer-enabled setting");
+            }
+
+            let bands_variant = equalizer.gains.to_vec().to_variant();
+            if imp.settings.value("equalizer-bands") != bands_variant {
+                imp.settings
+                    .set_value("equalizer-bands", &bands_variant)
+                    .expect("Unable to store equalizer-bands setting");
+            }
+
+            imp.equalizer_settings.replace(equalizer);
         }
     }
 
-    pub fn replaygain(&self) -> ReplayGainMode {
-        self.imp().replaygain_mode.get()
+    fn show_equalizer(&self) {
+        let current = self.imp().equalizer_settings.borrow().clone();
+        let dialog = EqualizerDialog::new(
+            &current,
+            clone!(
+                #[weak(rename_to = win)]
+                self,
+                move |updated| {
+                    win.set_equalizer_settings(updated);
+                }
+            ),
+        );
+        dialog.present(Some(self));
     }
 
     pub fn set_song_time(&self, elapsed: Option<u64>, remaining: Option<u64>) {

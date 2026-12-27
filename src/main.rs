@@ -6,6 +6,7 @@ mod audio;
 mod config;
 mod cover_picture;
 mod drag_overlay;
+mod equalizer_dialog;
 mod i18n;
 mod marquee;
 mod playback_control;

@@ -43,6 +43,12 @@ pub use controller::Controller;
 mod cover_cache;
 pub use cover_cache::CoverCache;
 
+mod equalizer;
+pub use equalizer::{
+    EqualizerSettings, EQ_BAND_COUNT, EQ_BAND_LABELS, EQ_FREQUENCIES, EQ_MAX_GAIN_DB,
+    EQ_MIN_GAIN_DB, EQ_PRESETS,
+};
+
 mod inhibit_controller;
 mod mpris_controller;
 pub use inhibit_controller::InhibitController;
@@ -58,9 +64,7 @@ mod song;
 mod state;
 mod waveform_generator;
 
-pub use player::{
-    AudioPlayer, PlaybackAction, PlaybackState, RepeatMode, ReplayGainMode, SeekDirection,
-};
+pub use player::{AudioPlayer, PlaybackAction, PlaybackState, RepeatMode, SeekDirection};
 pub use queue::Queue;
 pub use shuffle::ShuffleListModel;
 pub use song::Song;

@@ -8,60 +8,11 @@ on:
   workflow_dispatch:
 
 jobs:
-  flatpak:
-    name: Build Flatpak (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-latest
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Flatpak and flatpak-builder
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder
-
-      - name: Add Flathub repository and install GNOME SDK
-        run: |
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user --noninteractive flathub \
-            org.gnome.Platform//50 \
-            org.gnome.Sdk//50 \
-            org.freedesktop.Sdk.Extension.rust-stable//25.08
-
-      - name: Build Flatpak bundle
-        run: |
-          flatpak-builder --user --force-clean --repo=repo build-dir build-aux/io.bassi.Amberol.Plus.json
-          flatpak build-bundle --arch=${{ matrix.arch }} repo Amberol_Plus-${{ matrix.arch }}.flatpak io.bassi.Amberol --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
-
-      - name: Upload Flatpak artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Amberol_Plus-${{ matrix.arch }}
-          path: Amberol_Plus-${{ matrix.arch }}.flatpak
-          retention-days: 30
-
-  rpm:
-    name: Build Fedora 44 RPM (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+  rpm-arm64:
+    name: Build Fedora 45 RPM (aarch64)
+    runs-on: ubuntu-24.04-arm
     container:
-      image: fedora:44
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-latest
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
+      image: fedora:45
 
     steps:
       - name: Install build dependencies
@@ -99,12 +50,106 @@ jobs:
             -o "$HOME/rpmbuild/SOURCES/amberol-plus-${VERSION}.tar.gz"
           rpmbuild -bb build-aux/amberol-plus.spec
           mkdir -p rpm-out
-          cp "$HOME/rpmbuild/RPMS/${{ matrix.arch }}"/amberol-plus-*.rpm rpm-out/
+          cp "$HOME/rpmbuild/RPMS/aarch64"/amberol-plus-*.rpm rpm-out/
           ls -lh rpm-out/
 
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Amberol_Plus-rpm-fc44-${{ matrix.arch }}
+          name: Amberol_Plus-rpm-fc45-aarch64
           path: rpm-out/*.rpm
+          retention-days: 30
+
+  deb-arm64:
+    name: Build Ubuntu 26.04 DEB (arm64)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:26.04
+
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            git \
+            meson \
+            ninja-build \
+            gcc \
+            pkg-config \
+            cargo \
+            rustc \
+            blueprint-compiler \
+            gettext \
+            desktop-file-utils \
+            dpkg-dev \
+            libgdk-pixbuf-2.0-dev \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build DEB package
+        run: |
+          VERSION=$(grep -m1 '^Version:' build-aux/amberol-plus.spec | awk '{print $2}')
+          meson setup _build --prefix=/usr -Dprofile=default
+          meson compile -C _build
+          rm -rf pkgroot deb-out
+          DESTDIR="$PWD/pkgroot" meson install -C _build --no-rebuild
+
+          mkdir -p debian
+          printf 'Source: amberol-plus\n\nPackage: amberol-plus\nArchitecture: arm64\n' > debian/control
+          SHLIBS=$(dpkg-shlibdeps -O pkgroot/usr/bin/amberol | sed 's/^shlibs:Depends=//')
+          rm -rf debian
+
+          mkdir -p pkgroot/DEBIAN deb-out
+          cat > pkgroot/DEBIAN/control <<EOF
+          Package: amberol-plus
+          Version: ${VERSION}-1
+          Section: sound
+          Priority: optional
+          Architecture: arm64
+          Provides: amberol
+          Conflicts: amberol
+          Replaces: amberol
+          Depends: ${SHLIBS:+${SHLIBS}, }gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, hicolor-icon-theme
+          Maintainer: Lymeeee <123140165+Lymeeee@users.noreply.github.com>
+          Description: Small and simple sound and music player (Amberol Plus)
+           Amberol Plus is a fork of GNOME Amberol with fast playlist persistence,
+           direct main player view, folder library selector, incremental refresh,
+           parallel multi-threaded metadata scanning, and a 9-band equalizer.
+          EOF
+
+          cat > pkgroot/DEBIAN/postinst <<'EOF'
+          #!/bin/sh
+          set -e
+          glib-compile-schemas /usr/share/glib-2.0/schemas || true
+          gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+          update-desktop-database -q || true
+          EOF
+
+          cat > pkgroot/DEBIAN/postrm <<'EOF'
+          #!/bin/sh
+          set -e
+          glib-compile-schemas /usr/share/glib-2.0/schemas || true
+          gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+          update-desktop-database -q || true
+          EOF
+
+          chmod 0755 pkgroot/DEBIAN/postinst pkgroot/DEBIAN/postrm
+          dpkg-deb --root-owner-group --build pkgroot "deb-out/amberol-plus_${VERSION}-1_arm64.deb"
+          dpkg-deb -I "deb-out/amberol-plus_${VERSION}-1_arm64.deb"
+          ls -lh deb-out/
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Amberol_Plus-deb-arm64
+          path: deb-out/*.deb
           retention-days: 30

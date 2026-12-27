@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Amberol Plus contributors
+
+using Gtk 4.0;
+using Adw 1;
+
+template $AmberolEqualizerDialog: Adw.Dialog {
+  title: _("Equalizer");
+  content-width: 540;
+  content-height: 410;
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      [start]
+      Switch enable_switch {
+        valign: center;
+        tooltip-text: _("Enable Equalizer");
+
+        accessibility {
+          label: C_("a11y", "Enable equalizer");
+        }
+      }
+
+      [end]
+      Button reset_button {
+        label: _("Reset");
+        tooltip-text: _("Reset Equalizer");
+      }
+    }
+
+    content: Box content_box {
+      orientation: vertical;
+      spacing: 16;
+      margin-start: 18;
+      margin-end: 18;
+      margin-top: 12;
+      margin-bottom: 18;
+
+      Adw.PreferencesGroup {
+        Adw.ComboRow preset_row {
+          title: _("Preset");
+        }
+      }
+
+      ScrolledWindow {
+        hscrollbar-policy: automatic;
+        vscrollbar-policy: never;
+        propagate-natural-height: true;
+        vexpand: true;
+
+        styles [
+          "card",
+          "eq-card",
+        ]
+
+        child: Box {
+          orientation: horizontal;
+          spacing: 8;
+          margin-start: 12;
+          margin-end: 12;
+          margin-top: 14;
+          margin-bottom: 14;
+          vexpand: true;
+
+          Box {
+            orientation: vertical;
+            margin-top: 22;
+            margin-bottom: 22;
+
+            Label {
+              label: "+10 dB";
+              xalign: 1;
+              valign: start;
+
+              styles [
+                "caption",
+                "numeric",
+                "dim-label",
+              ]
+            }
+
+            Label {
+              label: "0 dB";
+              xalign: 1;
+              valign: center;
+              vexpand: true;
+
+              styles [
+                "caption",
+                "numeric",
+                "dim-label",
+              ]
+            }
+
+            Label {
+              label: "−10 dB";
+              xalign: 1;
+              valign: end;
+
+              styles [
+                "caption",
+                "numeric",
+                "dim-label",
+              ]
+            }
+          }
+
+          Box bands_box {
+            orientation: horizontal;
+            homogeneous: true;
+            spacing: 4;
+            hexpand: true;
+            vexpand: true;
+          }
+        };
+      }
+
+      Label preamp_label {
+        label: "0.0 dB";
+        halign: center;
+
+        styles [
+          "caption",
+          "numeric",
+          "dim-label",
+        ]
+      }
+    };
+  };
+}

@@ -199,26 +199,9 @@ menu primary_menu {
   }
 
   section {
-    submenu {
-      label: _("_ReplayGain");
-
-      item {
-        label: C_("replaygain-menu", "_Album");
-        action: "win.replaygain";
-        target: "album";
-      }
-
-      item {
-        label: C_("replaygain-menu", "_Song");
-        action: "win.replaygain";
-        target: "track";
-      }
-
-      item {
-        label: C_("replaygain-menu", "_Disabled");
-        action: "win.replaygain";
-        target: "off";
-      }
+    item {
+      label: _("_Equalizer");
+      action: "win.equalizer";
     }
   }
 

@@ -511,6 +511,88 @@ msgstr "当前正在播放“{artist}”的“{title}”"
 msgid "Unable to open folder"
 msgstr "无法打开文件夹"
 
+#: src/gtk/playback-control.blp:203
+msgid "_Equalizer"
+msgstr "均衡器(_E)"
+
+#: src/gtk/equalizer-dialog.blp:8
+msgid "Equalizer"
+msgstr "均衡器"
+
+#: src/gtk/equalizer-dialog.blp:17
+msgid "Enable Equalizer"
+msgstr "启用均衡器"
+
+#: src/gtk/equalizer-dialog.blp:20
+msgctxt "a11y"
+msgid "Enable equalizer"
+msgstr "启用均衡器"
+
+#: src/gtk/equalizer-dialog.blp:26
+msgid "Reset"
+msgstr "重置"
+
+#: src/gtk/equalizer-dialog.blp:27
+msgid "Reset Equalizer"
+msgstr "重置均衡器"
+
+#: src/gtk/equalizer-dialog.blp:40
+msgid "Preset"
+msgstr "预设"
+
+#: src/gtk/shortcuts-dialog.blp:95
+msgctxt "shortcut window"
+msgid "Open equalizer"
+msgstr "打开均衡器"
+
+#: src/equalizer_dialog.rs:31
+msgid "Flat"
+msgstr "平坦"
+
+#: src/equalizer_dialog.rs:32
+msgid "Bass Boost"
+msgstr "低音增强"
+
+#: src/equalizer_dialog.rs:33
+msgid "Treble Boost"
+msgstr "高音增强"
+
+#: src/equalizer_dialog.rs:34
+msgid "Vocal"
+msgstr "人声"
+
+#: src/equalizer_dialog.rs:35
+msgid "Pop"
+msgstr "流行"
+
+#: src/equalizer_dialog.rs:36
+msgid "Rock"
+msgstr "摇滚"
+
+#: src/equalizer_dialog.rs:37
+msgid "Jazz"
+msgstr "爵士"
+
+#: src/equalizer_dialog.rs:38
+msgid "Classical"
+msgstr "古典"
+
+#: src/equalizer_dialog.rs:39
+msgid "Electronic"
+msgstr "电子"
+
+#: src/equalizer_dialog.rs:40
+msgid "Acoustic"
+msgstr "原声"
+
+#: src/equalizer_dialog.rs:112
+msgid "Custom"
+msgstr "自定义"
+
+#: src/equalizer_dialog.rs:321
+msgid "Auto Preamp: {} dB"
+msgstr "自动前级增益：{} dB"
+
 #~ msgid "_Cancel"
 #~ msgstr "取消(_C)"
 
