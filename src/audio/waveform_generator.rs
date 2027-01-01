@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2022  Emmanuele Bassi
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use glib::clone;
 use gst::prelude::*;
@@ -21,6 +21,7 @@ mod imp {
         pub song: RefCell<Option<Song>>,
         pub peaks: RefCell<Option<Vec<(f64, f64)>>>,
         pub pipeline: RefCell<Option<(gst::Element, gst::bus::BusWatchGuard)>>,
+        pub generation: Cell<u64>,
     }
 
     #[glib::object_subclass]
@@ -70,8 +71,11 @@ impl Controller for WaveformGenerator {
     fn set_playback_state(&self, _playback_state: &PlaybackState) {}
 
     fn set_song(&self, song: &Song) {
+        let gen = self.imp().generation.get().wrapping_add(1);
+        self.imp().generation.set(gen);
+        self.stop_pipeline();
         self.imp().song.replace(Some(song.clone()));
-        self.load_peaks();
+        self.load_peaks(gen);
     }
 
     fn set_position(&self, _position: u64, _notify: bool) {}
@@ -88,7 +92,24 @@ impl WaveformGenerator {
         (*self.imp().peaks.borrow()).as_ref().cloned()
     }
 
-    fn save_peaks(&self) {
+    fn stop_pipeline(&self) {
+        if let Some((pipeline, _bus_watch)) = self.imp().pipeline.take() {
+            // Stop any running pipeline off the main thread so slow storage
+            // I/O cannot stall the UI while switching songs.
+            std::thread::spawn(move || {
+                pipeline.send_event(gst::event::Eos::new());
+                if let Err(err) = pipeline.set_state(gst::State::Null) {
+                    warn!("Unable to set existing pipeline to Null state: {}", err);
+                }
+            });
+        }
+    }
+
+    fn save_peaks(&self, gen: u64) {
+        if self.imp().generation.get() != gen {
+            return;
+        }
+
         if let Some(peaks) = self.peaks() {
             let song = match self.imp().song.borrow().as_ref() {
                 Some(s) => s.clone(),
@@ -106,27 +127,31 @@ impl WaveformGenerator {
 
                 cache.push(format!("{}.json", uuid));
 
-                let j = serde_json::to_string(&peaks).unwrap();
-                let file = gio::File::for_path(&cache);
-                file.replace_contents_async(
-                    j,
-                    None,
-                    false,
-                    gio::FileCreateFlags::NONE,
-                    gio::Cancellable::NONE,
-                    move |_| {
-                        debug!("Waveform cached at: {:?}", &cache);
-                    },
-                );
+                if let Ok(j) = serde_json::to_string(&peaks) {
+                    let file = gio::File::for_path(&cache);
+                    file.replace_contents_async(
+                        j,
+                        None,
+                        false,
+                        gio::FileCreateFlags::NONE,
+                        gio::Cancellable::NONE,
+                        move |_| {
+                            debug!("Waveform cached at: {:?}", &cache);
+                        },
+                    );
+                }
             }
         }
 
         self.notify("has-peaks");
     }
 
-    async fn load_peaks_cache(&self, cache: impl AsRef<std::path::Path>) {
+    async fn load_peaks_cache(&self, cache: impl AsRef<std::path::Path>, gen: u64) {
         let file = gio::File::for_path(&cache);
         if let Ok((bytes, _tag)) = file.load_contents_future().await {
+            if self.imp().generation.get() != gen {
+                return;
+            }
             match serde_json::from_slice(&bytes[..]) {
                 Ok(p) => {
                     debug!("Loaded cached waveform file");
@@ -135,16 +160,19 @@ impl WaveformGenerator {
                 }
                 Err(err) => {
                     debug!("Could not parse cached waveform file: {}", err);
-                    self.generate_peaks();
+                    self.generate_peaks(gen);
                 }
             }
         } else {
+            if self.imp().generation.get() != gen {
+                return;
+            }
             debug!("Could not read cached waveform file");
-            self.generate_peaks();
+            self.generate_peaks(gen);
         }
     }
 
-    fn load_peaks(&self) {
+    fn load_peaks(&self, gen: u64) {
         let song = match self.imp().song.borrow().as_ref() {
             Some(s) => s.clone(),
             None => return,
@@ -160,23 +188,18 @@ impl WaveformGenerator {
             ctx.spawn_local(clone!(
                 #[weak(rename_to = this)]
                 self,
-                async move { this.load_peaks_cache(&cache).await }
+                async move { this.load_peaks_cache(&cache, gen).await }
             ));
         }
     }
 
-    fn generate_peaks(&self) {
-        if let Some((pipeline, _bus_watch)) = self.imp().pipeline.take() {
-            // Stop any running pipeline off the main thread so slow storage
-            // I/O cannot stall the UI while switching songs.
-            self.imp().peaks.replace(None);
-            std::thread::spawn(move || {
-                pipeline.send_event(gst::event::Eos::new());
-                if let Err(err) = pipeline.set_state(gst::State::Null) {
-                    warn!("Unable to set existing pipeline to Null state: {}", err);
-                }
-            });
+    fn generate_peaks(&self, gen: u64) {
+        if self.imp().generation.get() != gen {
+            return;
         }
+
+        self.stop_pipeline();
+        self.imp().peaks.replace(None);
 
         let song = match self.imp().song.borrow().as_ref() {
             Some(s) => s.clone(),
@@ -233,6 +256,10 @@ impl WaveformGenerator {
                 move |_, msg| {
                     use gst::MessageView;
 
+                    if this.imp().generation.get() != gen {
+                        return glib::ControlFlow::Break;
+                    }
+
                     match msg.view() {
                         MessageView::Eos(..) => {
                             debug!("End of waveform stream");
@@ -243,7 +270,7 @@ impl WaveformGenerator {
                                 }
                             });
                             // We're done
-                            this.save_peaks();
+                            this.save_peaks(gen);
                             return glib::ControlFlow::Break;
                         }
                         MessageView::Error(err) => {
@@ -255,7 +282,7 @@ impl WaveformGenerator {
                                 }
                             });
                             // We're done
-                            this.save_peaks();
+                            this.save_peaks(gen);
                             return glib::ControlFlow::Break;
                         }
                         MessageView::Element(element) => {

@@ -5,12 +5,14 @@ use core::cmp::Ordering;
 use std::{
     collections::HashMap,
     fs,
+    io::{BufWriter, Write},
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
         Arc, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use color_thief::{get_palette, ColorFormat};
@@ -29,6 +31,53 @@ use crate::{
     audio::{CoverCache, Queue, RepeatMode, Song},
     config::APPLICATION_ID,
 };
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" {
+    fn mallopt(param: std::os::raw::c_int, value: std::os::raw::c_int) -> std::os::raw::c_int;
+    fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const M_ARENA_MAX: std::os::raw::c_int = -8;
+
+const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Cap glibc malloc arenas early (before spawning worker/GStreamer threads)
+/// unless the user explicitly configured `MALLOC_ARENA_MAX`.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            unsafe {
+                let _ = mallopt(M_ARENA_MAX, 2);
+            }
+        }
+    }
+}
+
+/// Periodically return freed heap pages to the OS on glibc Linux.
+pub fn trim_allocator_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static LAST_TRIM: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+        let should_trim = {
+            let mut last = LAST_TRIM.lock().unwrap();
+            match *last {
+                Some(t) if t.elapsed() < ALLOCATOR_TRIM_INTERVAL => false,
+                _ => {
+                    *last = Some(Instant::now());
+                    true
+                }
+            }
+        };
+        if should_trim {
+            unsafe {
+                let _ = malloc_trim(0);
+            }
+        }
+    }
+}
 
 pub fn settings_manager() -> gio::Settings {
     // We ship a single schema for both default and development profiles
@@ -243,8 +292,6 @@ fn cmp_like_nautilus(filename_a: &str, filename_b: &str) -> Ordering {
 }
 
 pub fn load_files_from_folder(folder: &gio::File, recursive: bool) -> Vec<gio::File> {
-    use std::time::Instant;
-
     let now = Instant::now();
     let res = load_files_from_folder_internal(folder, folder, recursive);
     debug!(
@@ -259,6 +306,13 @@ pub fn load_files_from_folder(folder: &gio::File, recursive: bool) -> Vec<gio::F
 
 static PLAYLIST_SAVE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static PLAYLIST_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PLAYBACK_STATE_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct PlaybackSnapshot {
+    current_uri: Option<String>,
+    repeat_mode: RepeatMode,
+    shuffled: bool,
+}
 
 struct CachedSong {
     uri: String,
@@ -297,6 +351,12 @@ fn playlists_cache_dir() -> PathBuf {
 fn playlist_state_path() -> PathBuf {
     let mut path = playlists_cache_dir();
     path.push("state.json");
+    path
+}
+
+fn playback_state_path() -> PathBuf {
+    let mut path = playlists_cache_dir();
+    path.push("playback.json");
     path
 }
 
@@ -346,7 +406,78 @@ fn snapshot_playlist(queue: &Queue) -> PlaylistSnapshot {
     }
 }
 
-fn write_playlist_snapshot(snapshot: &PlaylistSnapshot, generation: u64) {
+fn json_err(err: serde_json::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, err)
+}
+
+fn write_json_str<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *w, s).map_err(json_err)
+}
+
+fn write_json_opt_str<W: Write>(w: &mut W, s: Option<&str>) -> std::io::Result<()> {
+    match s {
+        Some(val) => write_json_str(w, val),
+        None => w.write_all(b"null"),
+    }
+}
+
+fn write_snapshot_json<W: Write>(w: &mut W, snapshot: &PlaylistSnapshot) -> std::io::Result<()> {
+    w.write_all(b"{\"version\":1,\"current_uri\":")?;
+    write_json_opt_str(w, snapshot.current_uri.as_deref())?;
+    w.write_all(b",\"library_folder\":")?;
+    write_json_opt_str(w, snapshot.library_folder.as_deref())?;
+    w.write_all(b",\"repeat_mode\":")?;
+    write_json_str(w, &snapshot.repeat_mode.to_string())?;
+    w.write_all(b",\"shuffled\":")?;
+    w.write_all(if snapshot.shuffled { "true" } else { "false" }.as_bytes())?;
+    w.write_all(b",\"palettes\":{")?;
+    for (idx, (k, v)) in snapshot.palettes.iter().enumerate() {
+        if idx > 0 {
+            w.write_all(b",")?;
+        }
+        write_json_str(w, k)?;
+        w.write_all(b":[")?;
+        for (cidx, rgba) in v.iter().enumerate() {
+            if cidx > 0 {
+                w.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut *w, rgba).map_err(json_err)?;
+        }
+        w.write_all(b"]")?;
+    }
+    w.write_all(b"},\"songs\":[")?;
+    for (idx, s) in snapshot.songs.iter().enumerate() {
+        if idx > 0 {
+            w.write_all(b",")?;
+        }
+        w.write_all(b"{\"uri\":")?;
+        write_json_str(w, &s.uri)?;
+        w.write_all(b",\"artist\":")?;
+        write_json_opt_str(w, s.artist.as_deref())?;
+        w.write_all(b",\"title\":")?;
+        write_json_opt_str(w, s.title.as_deref())?;
+        w.write_all(b",\"album\":")?;
+        write_json_opt_str(w, s.album.as_deref())?;
+        write!(w, ",\"duration\":{},\"uuid\":", s.duration)?;
+        write_json_opt_str(w, s.uuid.as_deref())?;
+        w.write_all(b",\"cover_uuid\":")?;
+        write_json_opt_str(w, s.cover_uuid.as_deref())?;
+        w.write_all(b"}")?;
+    }
+    w.write_all(b"]}")
+}
+
+fn write_playback_json<W: Write>(w: &mut W, snapshot: &PlaybackSnapshot) -> std::io::Result<()> {
+    w.write_all(b"{\"current_uri\":")?;
+    write_json_opt_str(w, snapshot.current_uri.as_deref())?;
+    w.write_all(b",\"repeat_mode\":")?;
+    write_json_str(w, &snapshot.repeat_mode.to_string())?;
+    w.write_all(b",\"shuffled\":")?;
+    w.write_all(if snapshot.shuffled { "true" } else { "false" }.as_bytes())?;
+    w.write_all(b"}")
+}
+
+fn write_playlist_snapshot(snapshot: &PlaylistSnapshot, generation: u64, playback_gen: u64) {
     let _guard = PLAYLIST_SAVE_LOCK.lock().unwrap();
     if PLAYLIST_GENERATION.load(AtomicOrdering::SeqCst) != generation {
         return;
@@ -355,46 +486,17 @@ fn write_playlist_snapshot(snapshot: &PlaylistSnapshot, generation: u64) {
     let dir = playlists_cache_dir();
     glib::mkdir_with_parents(&dir, 0o755);
 
-    let songs_json: Vec<serde_json::Value> = snapshot
-        .songs
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "uri": s.uri,
-                "artist": s.artist,
-                "title": s.title,
-                "album": s.album,
-                "duration": s.duration,
-                "uuid": s.uuid,
-                "cover_uuid": s.cover_uuid,
-            })
-        })
-        .collect();
-
-    let mut palettes_map = serde_json::Map::with_capacity(snapshot.palettes.len());
-    for (k, v) in &snapshot.palettes {
-        palettes_map.insert(k.clone(), serde_json::json!(v));
-    }
-
-    let root = serde_json::json!({
-        "version": 1,
-        "current_uri": snapshot.current_uri,
-        "library_folder": snapshot.library_folder,
-        "repeat_mode": snapshot.repeat_mode.to_string(),
-        "shuffled": snapshot.shuffled,
-        "palettes": palettes_map,
-        "songs": songs_json,
-    });
-
     let state_path = playlist_state_path();
     let tmp_path = dir.join("state.json.tmp");
 
-    match serde_json::to_vec(&root) {
-        Ok(bytes) => {
-            if let Err(e) = fs::write(&tmp_path, bytes) {
-                warn!("Unable to write temporary playlist state: {e}");
-                return;
-            }
+    let write_res = fs::File::create(&tmp_path).and_then(|file| {
+        let mut writer = BufWriter::new(file);
+        write_snapshot_json(&mut writer, snapshot)?;
+        writer.flush()
+    });
+
+    match write_res {
+        Ok(()) => {
             if let Err(e) = fs::rename(&tmp_path, &state_path) {
                 warn!("Unable to commit playlist state: {e}");
                 let _ = fs::remove_file(&tmp_path);
@@ -404,10 +506,65 @@ fn write_playlist_snapshot(snapshot: &PlaylistSnapshot, generation: u64) {
                     snapshot.songs.len(),
                     &state_path
                 );
+                if PLAYBACK_STATE_GEN.load(AtomicOrdering::SeqCst) == playback_gen {
+                    let playback_path = playback_state_path();
+                    if playback_path.exists() {
+                        let _ = fs::remove_file(&playback_path);
+                    }
+                }
             }
         }
-        Err(e) => warn!("Unable to serialize playlist state: {e}"),
+        Err(e) => {
+            warn!("Unable to write temporary playlist state: {e}");
+            let _ = fs::remove_file(&tmp_path);
+        }
     }
+}
+
+fn write_playback_snapshot(snapshot: &PlaybackSnapshot, playback_gen: u64) {
+    let _guard = PLAYLIST_SAVE_LOCK.lock().unwrap();
+    if PLAYBACK_STATE_GEN.load(AtomicOrdering::SeqCst) != playback_gen {
+        return;
+    }
+
+    let dir = playlists_cache_dir();
+    glib::mkdir_with_parents(&dir, 0o755);
+
+    let path = playback_state_path();
+    let tmp_path = dir.join("playback.json.tmp");
+
+    let mut bytes = Vec::with_capacity(160);
+    if let Err(e) = write_playback_json(&mut bytes, snapshot) {
+        warn!("Unable to serialize playback state: {e}");
+        return;
+    }
+
+    if let Err(e) = fs::write(&tmp_path, bytes) {
+        warn!("Unable to write temporary playback state: {e}");
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        warn!("Unable to commit playback state: {e}");
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+pub fn store_playback_state(queue: &Queue) {
+    if queue.is_empty() {
+        clear_cached_playlist();
+        return;
+    }
+
+    let playback_gen = PLAYBACK_STATE_GEN.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let snapshot = PlaybackSnapshot {
+        current_uri: queue.current_song().map(|s| s.uri()),
+        repeat_mode: queue.repeat_mode(),
+        shuffled: queue.is_shuffled(),
+    };
+    thread::spawn(move || {
+        write_playback_snapshot(&snapshot, playback_gen);
+    });
 }
 
 pub fn store_playlist(queue: &Queue) {
@@ -417,9 +574,11 @@ pub fn store_playlist(queue: &Queue) {
     }
 
     let generation = PLAYLIST_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let playback_gen = PLAYBACK_STATE_GEN.fetch_add(1, AtomicOrdering::SeqCst) + 1;
     let snapshot = snapshot_playlist(queue);
     thread::spawn(move || {
-        write_playlist_snapshot(&snapshot, generation);
+        write_playlist_snapshot(&snapshot, generation, playback_gen);
+        trim_allocator_memory();
     });
 }
 
@@ -430,14 +589,20 @@ pub fn store_playlist_sync(queue: &Queue) {
     }
 
     let generation = PLAYLIST_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let playback_gen = PLAYBACK_STATE_GEN.fetch_add(1, AtomicOrdering::SeqCst) + 1;
     let snapshot = snapshot_playlist(queue);
-    write_playlist_snapshot(&snapshot, generation);
+    write_playlist_snapshot(&snapshot, generation, playback_gen);
 }
 
 pub fn clear_cached_playlist() {
     PLAYLIST_GENERATION.fetch_add(1, AtomicOrdering::SeqCst);
+    PLAYBACK_STATE_GEN.fetch_add(1, AtomicOrdering::SeqCst);
     let _guard = PLAYLIST_SAVE_LOCK.lock().unwrap();
-    for path in [playlist_state_path(), playlist_pls_path()] {
+    for path in [
+        playlist_state_path(),
+        playback_state_path(),
+        playlist_pls_path(),
+    ] {
         if path.exists() {
             if let Err(e) = fs::remove_file(&path) {
                 debug!("Unable to remove cached playlist {:?}: {e}", &path);
@@ -495,7 +660,7 @@ pub fn load_playlist_snapshot() -> Option<RestoredPlaylist> {
         }
     }
 
-    let current_uri = root
+    let mut current_uri = root
         .get("current_uri")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
@@ -505,16 +670,34 @@ pub fn load_playlist_snapshot() -> Option<RestoredPlaylist> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let repeat_mode = match root.get("repeat_mode").and_then(|v| v.as_str()) {
+    let mut repeat_mode = match root.get("repeat_mode").and_then(|v| v.as_str()) {
         Some("repeat-all") => RepeatMode::RepeatAll,
         Some("repeat-one") => RepeatMode::RepeatOne,
         _ => RepeatMode::Consecutive,
     };
 
-    let shuffled = root
+    let mut shuffled = root
         .get("shuffled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    if let Ok(pb_bytes) = fs::read(playback_state_path()) {
+        if let Ok(pb_root) = serde_json::from_slice::<serde_json::Value>(&pb_bytes) {
+            if let Some(val) = pb_root.get("current_uri") {
+                current_uri = val.as_str().map(|s| s.to_string());
+            }
+            if let Some(mode) = pb_root.get("repeat_mode").and_then(|v| v.as_str()) {
+                repeat_mode = match mode {
+                    "repeat-all" => RepeatMode::RepeatAll,
+                    "repeat-one" => RepeatMode::RepeatOne,
+                    _ => RepeatMode::Consecutive,
+                };
+            }
+            if let Some(s) = pb_root.get("shuffled").and_then(|v| v.as_bool()) {
+                shuffled = s;
+            }
+        }
+    }
 
     let mut songs = Vec::with_capacity(songs_arr.len());
     let mut current_index = None;

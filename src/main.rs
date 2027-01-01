@@ -31,6 +31,8 @@ use log::{debug, error, LevelFilter};
 use self::application::Application;
 
 fn main() -> glib::ExitCode {
+    utils::configure_allocator();
+
     let mut builder = pretty_env_logger::formatted_builder();
     if APPLICATION_ID.ends_with("Devel") {
         builder.filter(Some("amberol"), LevelFilter::Debug);

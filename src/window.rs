@@ -505,7 +505,7 @@ impl Window {
                 }
 
                 if !imp.restoring_playlist.get() && !queue.is_empty() {
-                    utils::store_playlist(queue);
+                    utils::store_playback_state(queue);
                 }
             }
 
@@ -1147,7 +1147,7 @@ impl Window {
                             .set_repeat_mode(queue.repeat_mode());
 
                         if !win.imp().restoring_playlist.get() && !queue.is_empty() {
-                            utils::store_playlist(queue);
+                            utils::store_playback_state(queue);
                         }
                     }
                 ),
@@ -1173,7 +1173,7 @@ impl Window {
                         }
 
                         if !win.imp().restoring_playlist.get() && !queue.is_empty() {
-                            utils::store_playlist(queue);
+                            utils::store_playback_state(queue);
                         }
                     }
                 ),

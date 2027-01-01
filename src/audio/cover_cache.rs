@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::utils;
 
-const MAX_CACHE_ENTRIES: usize = 128;
+const MAX_CACHE_ENTRIES: usize = 48;
+const MAX_MISSING_ENTRIES: usize = 2048;
 
 #[derive(Debug)]
 struct CacheEntry {
@@ -64,51 +65,52 @@ fn cover_loader_sender() -> &'static async_channel::Sender<CoverJob> {
 
     SENDER.get_or_init(|| {
         let (tx, rx) = async_channel::unbounded::<CoverJob>();
-        let workers = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 4);
 
-        for i in 0..workers {
-            let rx = rx.clone();
-            let _ = thread::Builder::new()
-                .name(format!("cover-loader-{}", i))
-                .spawn(move || {
-                    while let Ok(job) = rx.recv_blocking() {
-                        let result = load_cover_blocking(
-                            &job.uuid,
-                            job.cached_palette.as_deref(),
-                            job.path.as_deref(),
-                        );
+        // Keep a single dedicated cover decoding thread to avoid multiplying
+        // glibc malloc arenas and cross-thread texture allocation churn.
+        let _ = thread::Builder::new()
+            .name("cover-loader-0".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv_blocking() {
+                    let result = load_cover_blocking(
+                        &job.uuid,
+                        job.cached_palette.as_deref(),
+                        job.path.as_deref(),
+                    );
 
-                        let waiters = {
-                            let mut cache = CoverCache::global().lock().unwrap();
-                            if cache.generation != job.generation {
-                                None
-                            } else {
-                                match &result {
-                                    Some((art, actual_uuid)) => {
-                                        cache.add_entry(&job.uuid, art.clone());
-                                        if actual_uuid != &job.uuid {
-                                            cache.add_entry(actual_uuid, art.clone());
-                                        }
-                                    }
-                                    None => {
-                                        cache.missing.insert(job.uuid.clone());
+                    let (waiters, evicted) = {
+                        let mut cache = CoverCache::global().lock().unwrap();
+                        if cache.generation != job.generation {
+                            (None, Vec::new())
+                        } else {
+                            let mut evicted = Vec::new();
+                            match &result {
+                                Some((art, actual_uuid)) => {
+                                    evicted.extend(cache.add_entry(&job.uuid, art.clone()));
+                                    if actual_uuid != &job.uuid {
+                                        evicted.extend(cache.add_entry(actual_uuid, art.clone()));
                                     }
                                 }
-                                cache.in_flight.remove(&job.uuid)
+                                None => {
+                                    cache.insert_missing(job.uuid.clone());
+                                }
                             }
-                        };
+                            (cache.in_flight.remove(&job.uuid), evicted)
+                        }
+                    };
 
-                        if let Some(waiters) = waiters {
-                            for waiter in waiters {
-                                let _ = waiter.send_blocking(result.clone());
-                            }
+                    if let Some(waiters) = waiters {
+                        for waiter in waiters {
+                            let _ = waiter.send_blocking(result.clone());
                         }
                     }
-                });
-        }
+
+                    if !evicted.is_empty() {
+                        drop(evicted);
+                        utils::trim_allocator_memory();
+                    }
+                }
+            });
 
         tx
     })
@@ -305,7 +307,14 @@ impl CoverCache {
         }
     }
 
-    fn add_entry(&mut self, uuid: &str, cover: CoverArt) {
+    fn insert_missing(&mut self, uuid: String) {
+        if self.missing.len() >= MAX_MISSING_ENTRIES && !self.missing.contains(&uuid) {
+            self.missing.clear();
+        }
+        self.missing.insert(uuid);
+    }
+
+    fn add_entry(&mut self, uuid: &str, cover: CoverArt) -> Vec<CoverArt> {
         self.missing.remove(uuid);
         self.access_counter = self.access_counter.wrapping_add(1);
         let stamp = self.access_counter;
@@ -317,6 +326,7 @@ impl CoverCache {
             },
         );
 
+        let mut evicted = Vec::new();
         while self.entries.len() > MAX_CACHE_ENTRIES {
             if let Some(oldest_key) = self
                 .entries
@@ -324,11 +334,14 @@ impl CoverCache {
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(k, _)| k.clone())
             {
-                self.entries.remove(&oldest_key);
+                if let Some(entry) = self.entries.remove(&oldest_key) {
+                    evicted.push(entry.art);
+                }
             } else {
                 break;
             }
         }
+        evicted
     }
 
     pub fn lookup_cached(uuid: &str) -> Option<CoverArt> {
@@ -392,7 +405,7 @@ impl CoverCache {
             Some((uuid, palette, saved_path))
         } else {
             let mut cache = CoverCache::global().lock().unwrap();
-            cache.missing.insert(uuid);
+            cache.insert_missing(uuid);
             None
         }
     }

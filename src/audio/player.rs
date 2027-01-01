@@ -18,6 +18,7 @@ use crate::{
         Controller, CoverCache, EqualizerSettings, GstBackend, InhibitController, MprisController,
         PlayerState, Queue, Song, WaveformGenerator,
     },
+    utils,
 };
 
 #[derive(Clone, Debug)]
@@ -501,6 +502,8 @@ impl AudioPlayer {
 
         let mut cover_cache = CoverCache::global().lock().unwrap();
         cover_cache.clear();
+        drop(cover_cache);
+        utils::trim_allocator_memory();
     }
 
     pub fn remove_song(&self, song: &Song) {
